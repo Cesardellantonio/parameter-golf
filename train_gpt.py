@@ -812,7 +812,8 @@ class ContinuousCache:
 
     def mix(self, base_logits: Tensor, hidden: Tensor) -> Tensor:
         if self.lam <= 0.0 or not self.keys:
-            return F.log_softmax(base_logits, dim=-1)
+            flat_logits = base_logits.reshape(-1, base_logits.size(-1)).float()
+            return F.log_softmax(flat_logits, dim=-1)
         k = torch.cat(self.keys, dim=0)
         t = torch.cat(self.targets, dim=0)
         q = hidden.reshape(-1, hidden.size(-1))
