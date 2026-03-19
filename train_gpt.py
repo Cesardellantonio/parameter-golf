@@ -1,120 +1,414 @@
 """
-The `train_gpt.py` and `train_gpt_mlx.py` scripts are intended as good launching-off points for new participants, not SOTA configs. We'll accept PRs that tune, improve, or simplify these scripts without significantly increasing complexity, but competitive submissions should stay in the `/records` folder.
+Adaptive recurrent int4 trainer for the Parameter Golf challenge.
 
-Hard stop: To keep readable for newcomers, let's make sure `train_gpt.py` and `train_gpt_mlx.py` never are longer than 1500 lines.
+This script is an experiment harness first:
+- recurrent shared-basis decoder with cheap per-depth adapters
+- optional continuous cache during evaluation only
+- optional fake-int4 finish and packed-int4 export
+- ablation presets, artifact budget enforcement, and submission packaging
+
+Hard stop: keep this file self-contained so it can be copied into a record folder.
 """
 
 from __future__ import annotations
 
-import copy
+import contextlib
+import dataclasses
+import datetime as dt
 import glob
 import io
+import json
 import math
 import os
 import random
+import re
+import shutil
 import subprocess
 import sys
 import time
 import uuid
 import zlib
 from pathlib import Path
+from typing import Any, Iterable
 
-import numpy as np
-import sentencepiece as spm
+try:
+    import numpy as np
+except ImportError:
+    np = None
+try:
+    import sentencepiece as spm
+except ImportError:
+    spm = None
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-# -----------------------------
-# HYPERPARAMETERS
-# -----------------------------
-# Default Simple Baseline run:
-# - 9 transformer blocks at width 512
-# - 8 attention heads with 4 KV heads (GQA) and 2x MLP expansion
-# - vocab size 1024, sequence length 1024, tied embeddings
-# - 524,288 train tokens per step for 20,000 iterations with a ~10 minute cap
+RUN_MODES = {"smoke", "ablation", "full"}
+ABLATIONS = {
+    "baseline_cache",
+    "recurrent",
+    "recurrent_cache",
+    "recurrent_int4_ptq",
+    "recurrent_int4_qat",
+    "recurrent_int4_qat_cache",
+    "recurrent_kv2_fallback",
+}
+SUBMISSION_TRACKS = {
+    "non_record_16mb": "track_non_record_16mb",
+    "track_10min_16mb": "track_10min_16mb",
+}
+CONTROL_NAME_FRAGMENTS = ("scale", "mix", "gain", "skip")
 
-class Hyperparameters:
-    # Data paths are shard globs produced by the existing preprocessing pipeline.
-    data_path = os.environ.get("DATA_PATH", "./data/datasets/fineweb10B_sp1024")
-    train_files = os.path.join(data_path, "fineweb_train_*.bin")
-    val_files = os.path.join(data_path, "fineweb_val_*.bin")
-    tokenizer_path = os.environ.get("TOKENIZER_PATH", "./data/tokenizers/fineweb_1024_bpe.model")
-    run_id = os.environ.get("RUN_ID", str(uuid.uuid4()))
-    seed = int(os.environ.get("SEED", 1337))
 
-    # Validation cadence and batch size. Validation always uses the full fineweb_val split.
-    val_batch_size = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
-    val_loss_every = int(os.environ.get("VAL_LOSS_EVERY", 1000))
-    train_log_every = int(os.environ.get("TRAIN_LOG_EVERY", 200))
+def env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    raw = raw.strip().lower()
+    if raw in {"1", "true", "yes", "y", "on"}:
+        return True
+    if raw in {"0", "false", "no", "n", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean-like value, got {raw!r}")
 
-    # Training length.
-    iterations = int(os.environ.get("ITERATIONS", 20000))
-    warmdown_iters = int(os.environ.get("WARMDOWN_ITERS", 1200))
-    warmup_steps = int(os.environ.get("WARMUP_STEPS", 20))
-    train_batch_tokens = int(os.environ.get("TRAIN_BATCH_TOKENS", 524_288))
-    train_seq_len = int(os.environ.get("TRAIN_SEQ_LEN", 1024))
-    max_wallclock_seconds = float(os.environ.get("MAX_WALLCLOCK_SECONDS", 600.0))
-    qk_gain_init = float(os.environ.get("QK_GAIN_INIT", 1.5))
 
-    # Model shape.
-    vocab_size = int(os.environ.get("VOCAB_SIZE", 1024))
-    num_layers = int(os.environ.get("NUM_LAYERS", 9))
-    num_kv_heads = int(os.environ.get("NUM_KV_HEADS", 4))
-    model_dim = int(os.environ.get("MODEL_DIM", 512))
-    num_heads = int(os.environ.get("NUM_HEADS", 8))
-    mlp_mult = int(os.environ.get("MLP_MULT", 2))
-    tie_embeddings = bool(int(os.environ.get("TIE_EMBEDDINGS", "1")))
-    rope_base = float(os.environ.get("ROPE_BASE", 10000.0))
-    logit_softcap = float(os.environ.get("LOGIT_SOFTCAP", 30.0))
+def env_int(name: str, default: int) -> int:
+    return int(os.environ.get(name, default))
 
-    # Optimizer hyperparameters.
-    embed_lr = float(os.environ.get("EMBED_LR", 0.6))
-    head_lr = float(os.environ.get("HEAD_LR", 0.008))
-    tied_embed_lr = float(os.environ.get("TIED_EMBED_LR", 0.05))
-    tied_embed_init_std = float(os.environ.get("TIED_EMBED_INIT_STD", 0.005))
-    matrix_lr = float(os.environ.get("MATRIX_LR", 0.04))
-    scalar_lr = float(os.environ.get("SCALAR_LR", 0.04))
-    muon_momentum = float(os.environ.get("MUON_MOMENTUM", 0.95))
-    muon_backend_steps = int(os.environ.get("MUON_BACKEND_STEPS", 5))
-    muon_momentum_warmup_start = float(os.environ.get("MUON_MOMENTUM_WARMUP_START", 0.85))
-    muon_momentum_warmup_steps = int(os.environ.get("MUON_MOMENTUM_WARMUP_STEPS", 500))
-    beta1 = float(os.environ.get("BETA1", 0.9))
-    beta2 = float(os.environ.get("BETA2", 0.95))
-    adam_eps = float(os.environ.get("ADAM_EPS", 1e-8))
-    grad_clip_norm = float(os.environ.get("GRAD_CLIP_NORM", 0.0))
 
-# -----------------------------
-# MUON OPTIMIZER 
-# -----------------------------
-# 
-# As borrowed from modded-nanogpt
-# Background on Muon: https://kellerjordan.github.io/posts/muon/
+def env_float(name: str, default: float) -> float:
+    return float(os.environ.get(name, default))
 
-def zeropower_via_newtonschulz5(G: Tensor, steps: int = 10, eps: float = 1e-7) -> Tensor:
-    # Orthogonalize a 2D update matrix with a fast Newton-Schulz iteration.
-    # Muon uses this to normalize matrix-shaped gradients before applying them.
+
+def env_present(name: str) -> bool:
+    return name in os.environ
+
+
+def git_output(args: list[str], cwd: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+    except Exception:
+        return ""
+    return proc.stdout.strip()
+
+
+def require_dependency(name: str, module: Any) -> None:
+    if module is None:
+        raise RuntimeError(f"{name} is required for this operation; install it before running train_gpt.py")
+
+
+def slugify(value: str, default: str = "run") -> str:
+    value = re.sub(r"[^a-zA-Z0-9._-]+", "_", value).strip("._-").lower()
+    return value or default
+
+@dataclasses.dataclass
+class H:
+    # control plane
+    run_mode: str = os.environ.get("RUN_MODE", "full")
+    ablation: str = os.environ.get("ABLATION", "recurrent_int4_qat_cache")
+    write_submission_package: bool = env_bool("WRITE_SUBMISSION_PACKAGE", False)
+    submission_track: str = os.environ.get("SUBMISSION_TRACK", "non_record_16mb")
+    artifact_budget_bytes: int = env_int("ARTIFACT_BUDGET_BYTES", 16_000_000)
+    promotion_baseline_summary_path: str = os.environ.get("PROMOTION_BASELINE_SUMMARY_PATH", "")
+    submission_name: str = os.environ.get("SUBMISSION_NAME", "")
+    submission_blurb: str = os.environ.get("SUBMISSION_BLURB", "")
+    author: str = os.environ.get("AUTHOR", "")
+    github_id: str = os.environ.get("GITHUB_ID", "")
+
+    # data
+    data_path: str = os.environ.get("DATA_PATH", "./data/datasets/fineweb10B_sp1024")
+    tokenizer_path: str = os.environ.get("TOKENIZER_PATH", "./data/tokenizers/fineweb_1024_bpe.model")
+    run_id: str = os.environ.get("RUN_ID", str(uuid.uuid4()))
+    seed: int = env_int("SEED", 1337)
+
+    # training
+    iterations: int = env_int("ITERATIONS", 12_000)
+    warmup_steps: int = env_int("WARMUP_STEPS", 64)
+    warmdown_iters: int = env_int("WARMDOWN_ITERS", 1_200)
+    train_batch_tokens: int = env_int("TRAIN_BATCH_TOKENS", 524_288)
+    train_seq_len: int = env_int("TRAIN_SEQ_LEN", 1024)
+    val_batch_size: int = env_int("VAL_BATCH_SIZE", 524_288)
+    val_loss_every: int = env_int("VAL_LOSS_EVERY", 500)
+    train_log_every: int = env_int("TRAIN_LOG_EVERY", 100)
+    max_wallclock_seconds: float = env_float("MAX_WALLCLOCK_SECONDS", 600.0)
+
+    # baseline shape
+    num_layers: int = env_int("NUM_LAYERS", 9)
+
+    # recurrent shape
+    vocab_size: int = env_int("VOCAB_SIZE", 1024)
+    model_dim: int = env_int("MODEL_DIM", 768)
+    num_heads: int = env_int("NUM_HEADS", 12)
+    num_kv_heads: int = env_int("NUM_KV_HEADS", 1)
+    unique_blocks: int = env_int("UNIQUE_BLOCKS", 4)
+    repeat_factor: int = env_int("REPEAT_FACTOR", 3)
+    mlp_mult: int = env_int("MLP_MULT", 2)
+    tie_embeddings: bool = env_bool("TIE_EMBEDDINGS", True)
+    rope_base: float = env_float("ROPE_BASE", 10_000.0)
+    logit_softcap: float = env_float("LOGIT_SOFTCAP", 30.0)
+    qk_gain_init: float = env_float("QK_GAIN_INIT", 1.25)
+
+    # evaluation-time cache
+    cache_window: int = env_int("CACHE_WINDOW", 1024)
+    cache_theta: float = env_float("CACHE_THETA", 25.0)
+    cache_lambda: float = env_float("CACHE_LAMBDA", 0.12)
+
+    # optimization
+    matrix_lr: float = env_float("MATRIX_LR", 0.03)
+    scalar_lr: float = env_float("SCALAR_LR", 0.002)
+    embed_lr: float = env_float("EMBED_LR", 0.04)
+    beta1: float = env_float("BETA1", 0.9)
+    beta2: float = env_float("BETA2", 0.95)
+    adam_eps: float = env_float("ADAM_EPS", 1e-8)
+    muon_momentum: float = env_float("MUON_MOMENTUM", 0.95)
+    muon_backend_steps: int = env_int("MUON_BACKEND_STEPS", 5)
+    grad_clip_norm: float = env_float("GRAD_CLIP_NORM", 1.0)
+
+    # compression-aware training
+    qat_start_frac: float = env_float("QAT_START_FRAC", 0.8)
+    sparsity_lambda: float = env_float("SPARSITY_LAMBDA", 1e-6)
+    fake_int4_clip_percentile: float = env_float("FAKE_INT4_CLIP_PERCENTILE", 99.9)
+
+    # export
+    int4_keep_fp16_max_numel: int = env_int("INT4_KEEP_FP16_MAX_NUMEL", 65_536)
+    int4_clip_percentile: float = env_float("INT4_CLIP_PERCENTILE", 99.9)
+
+    # derived toggles
+    use_recurrent_arch: bool = True
+    enable_cache_eval: bool = True
+    enable_qat: bool = True
+    export_mode: str = "int4"
+
+    # derived paths
+    train_files: str = dataclasses.field(init=False)
+    val_files: str = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        self.train_files = os.path.join(self.data_path, "fineweb_train_*.bin")
+        self.val_files = os.path.join(self.data_path, "fineweb_val_*.bin")
+        self.apply_run_mode_presets()
+        self.apply_ablation_presets()
+
+    @property
+    def effective_layers(self) -> int:
+        if self.use_recurrent_arch:
+            return self.unique_blocks * self.repeat_factor
+        return self.num_layers
+
+    def maybe_set(self, attr: str, value: Any, env_name: str) -> None:
+        if not env_present(env_name):
+            setattr(self, attr, value)
+
+    def apply_run_mode_presets(self) -> None:
+        if self.run_mode == "smoke":
+            self.maybe_set("iterations", 8, "ITERATIONS")
+            self.maybe_set("warmup_steps", 0, "WARMUP_STEPS")
+            self.maybe_set("warmdown_iters", 0, "WARMDOWN_ITERS")
+            self.maybe_set("train_batch_tokens", 8_192, "TRAIN_BATCH_TOKENS")
+            self.maybe_set("val_batch_size", 8_192, "VAL_BATCH_SIZE")
+            self.maybe_set("val_loss_every", 0, "VAL_LOSS_EVERY")
+            self.maybe_set("train_log_every", 1, "TRAIN_LOG_EVERY")
+            self.maybe_set("max_wallclock_seconds", 0.0, "MAX_WALLCLOCK_SECONDS")
+        elif self.run_mode == "ablation":
+            self.maybe_set("iterations", 2_000, "ITERATIONS")
+            self.maybe_set("warmup_steps", 20, "WARMUP_STEPS")
+            self.maybe_set("val_loss_every", 200, "VAL_LOSS_EVERY")
+            self.maybe_set("train_log_every", 50, "TRAIN_LOG_EVERY")
+        elif self.run_mode == "full":
+            return
+
+    def apply_ablation_presets(self) -> None:
+        if self.ablation == "baseline_cache":
+            self.use_recurrent_arch = False
+            self.enable_cache_eval = True
+            self.enable_qat = False
+            self.export_mode = "raw"
+            self.maybe_set("num_layers", 9, "NUM_LAYERS")
+            self.maybe_set("model_dim", 512, "MODEL_DIM")
+            self.maybe_set("num_heads", 8, "NUM_HEADS")
+            self.maybe_set("num_kv_heads", 4, "NUM_KV_HEADS")
+            self.maybe_set("mlp_mult", 2, "MLP_MULT")
+            self.maybe_set("qk_gain_init", 1.5, "QK_GAIN_INIT")
+            self.maybe_set("embed_lr", 0.6, "EMBED_LR")
+            self.maybe_set("matrix_lr", 0.04, "MATRIX_LR")
+            self.maybe_set("scalar_lr", 0.04, "SCALAR_LR")
+            return
+
+        self.use_recurrent_arch = True
+        self.maybe_set("unique_blocks", 4, "UNIQUE_BLOCKS")
+        self.maybe_set("repeat_factor", 3, "REPEAT_FACTOR")
+        self.maybe_set("model_dim", 768, "MODEL_DIM")
+        self.maybe_set("num_heads", 12, "NUM_HEADS")
+        self.maybe_set("num_kv_heads", 1, "NUM_KV_HEADS")
+        self.maybe_set("mlp_mult", 2, "MLP_MULT")
+
+        if self.ablation == "recurrent":
+            self.enable_cache_eval = False
+            self.enable_qat = False
+            self.export_mode = "raw"
+        elif self.ablation == "recurrent_cache":
+            self.enable_cache_eval = True
+            self.enable_qat = False
+            self.export_mode = "raw"
+        elif self.ablation == "recurrent_int4_ptq":
+            self.enable_cache_eval = False
+            self.enable_qat = False
+            self.export_mode = "int4"
+        elif self.ablation == "recurrent_int4_qat":
+            self.enable_cache_eval = False
+            self.enable_qat = True
+            self.export_mode = "int4"
+        elif self.ablation == "recurrent_int4_qat_cache":
+            self.enable_cache_eval = True
+            self.enable_qat = True
+            self.export_mode = "int4"
+        elif self.ablation == "recurrent_kv2_fallback":
+            self.enable_cache_eval = True
+            self.enable_qat = True
+            self.export_mode = "int4"
+            self.maybe_set("num_kv_heads", 2, "NUM_KV_HEADS")
+
+    def to_public_dict(self) -> dict[str, Any]:
+        keys = [
+            "run_mode",
+            "ablation",
+            "write_submission_package",
+            "submission_track",
+            "artifact_budget_bytes",
+            "data_path",
+            "tokenizer_path",
+            "run_id",
+            "seed",
+            "iterations",
+            "warmup_steps",
+            "warmdown_iters",
+            "train_batch_tokens",
+            "train_seq_len",
+            "val_batch_size",
+            "val_loss_every",
+            "train_log_every",
+            "max_wallclock_seconds",
+            "num_layers",
+            "vocab_size",
+            "model_dim",
+            "num_heads",
+            "num_kv_heads",
+            "unique_blocks",
+            "repeat_factor",
+            "mlp_mult",
+            "tie_embeddings",
+            "rope_base",
+            "logit_softcap",
+            "qk_gain_init",
+            "cache_window",
+            "cache_theta",
+            "cache_lambda",
+            "matrix_lr",
+            "scalar_lr",
+            "embed_lr",
+            "beta1",
+            "beta2",
+            "adam_eps",
+            "muon_momentum",
+            "muon_backend_steps",
+            "grad_clip_norm",
+            "qat_start_frac",
+            "sparsity_lambda",
+            "fake_int4_clip_percentile",
+            "int4_keep_fp16_max_numel",
+            "int4_clip_percentile",
+            "use_recurrent_arch",
+            "enable_cache_eval",
+            "enable_qat",
+            "export_mode",
+        ]
+        return {key: getattr(self, key) for key in keys}
+
+def validate_cfg(cfg: H, world_size: int, grad_accum_steps: int) -> None:
+    if cfg.run_mode not in RUN_MODES:
+        raise ValueError(f"RUN_MODE must be one of {sorted(RUN_MODES)}, got {cfg.run_mode!r}")
+    if cfg.ablation not in ABLATIONS:
+        raise ValueError(f"ABLATION must be one of {sorted(ABLATIONS)}, got {cfg.ablation!r}")
+    if cfg.submission_track not in SUBMISSION_TRACKS:
+        raise ValueError(
+            f"SUBMISSION_TRACK must be one of {sorted(SUBMISSION_TRACKS)}, got {cfg.submission_track!r}"
+        )
+    if cfg.model_dim <= 0 or cfg.num_heads <= 0 or cfg.num_kv_heads <= 0:
+        raise ValueError("MODEL_DIM, NUM_HEADS, and NUM_KV_HEADS must be positive")
+    if cfg.model_dim % cfg.num_heads != 0:
+        raise ValueError("MODEL_DIM must be divisible by NUM_HEADS")
+    if cfg.num_heads % cfg.num_kv_heads != 0:
+        raise ValueError("NUM_HEADS must be divisible by NUM_KV_HEADS")
+    if cfg.use_recurrent_arch:
+        if cfg.unique_blocks <= 0 or cfg.repeat_factor <= 0:
+            raise ValueError("UNIQUE_BLOCKS and REPEAT_FACTOR must be positive for recurrent runs")
+    elif cfg.num_layers <= 0:
+        raise ValueError("NUM_LAYERS must be positive for baseline runs")
+    if cfg.train_seq_len <= 0:
+        raise ValueError("TRAIN_SEQ_LEN must be positive")
+    denom = world_size * grad_accum_steps * cfg.train_seq_len
+    if cfg.train_batch_tokens % denom != 0:
+        raise ValueError(
+            "TRAIN_BATCH_TOKENS must be divisible by WORLD_SIZE * GRAD_ACCUM_STEPS * TRAIN_SEQ_LEN"
+        )
+    if cfg.val_batch_size % denom != 0:
+        raise ValueError(
+            "VAL_BATCH_SIZE must be divisible by WORLD_SIZE * GRAD_ACCUM_STEPS * TRAIN_SEQ_LEN"
+        )
+    if cfg.enable_cache_eval:
+        if cfg.cache_window <= 0:
+            raise ValueError("CACHE_WINDOW must be positive when cache eval is enabled")
+        if cfg.cache_theta <= 0.0:
+            raise ValueError("CACHE_THETA must be positive when cache eval is enabled")
+        if cfg.cache_lambda <= 0.0:
+            raise ValueError("CACHE_LAMBDA must be positive when cache eval is enabled")
+    if cfg.artifact_budget_bytes <= 0:
+        raise ValueError("ARTIFACT_BUDGET_BYTES must be positive")
+    require_dependency("numpy", np)
+    require_dependency("sentencepiece", spm)
+    if not Path(cfg.tokenizer_path).is_file():
+        raise FileNotFoundError(f"TOKENIZER_PATH does not exist: {cfg.tokenizer_path}")
+    train_files = sorted(glob.glob(cfg.train_files))
+    val_files = sorted(glob.glob(cfg.val_files))
+    if not train_files:
+        raise FileNotFoundError(f"No training shards found for pattern: {cfg.train_files}")
+    if not val_files:
+        raise FileNotFoundError(f"No validation shards found for pattern: {cfg.val_files}")
+    if cfg.write_submission_package and not cfg.promotion_baseline_summary_path:
+        raise ValueError(
+            "WRITE_SUBMISSION_PACKAGE=1 requires PROMOTION_BASELINE_SUMMARY_PATH so candidate gating "
+            "can compare against the cache-disabled recurrent baseline"
+        )
+    if cfg.write_submission_package and cfg.submission_track == "track_10min_16mb":
+        raise ValueError(
+            "Packaging to track_10min_16mb is intentionally deferred until a reproduced 8xH100 "
+            "record run is available; use SUBMISSION_TRACK=non_record_16mb for now"
+        )
+
+def zeropower_via_newtonschulz5(g: Tensor, steps: int = 5, eps: float = 1e-7) -> Tensor:
     a, b, c = (3.4445, -4.7750, 2.0315)
-    X = G.bfloat16()
-    X /= X.norm() + eps
-    transposed = G.size(0) > G.size(1)
+    x = g.bfloat16()
+    x /= x.norm() + eps
+    transposed = g.size(0) > g.size(1)
     if transposed:
-        X = X.T
+        x = x.T
     for _ in range(steps):
-        A = X @ X.T
-        B = b * A + c * A @ A
-        X = a * X + B @ X
-    return X.T if transposed else X
-
+        a_mat = x @ x.T
+        b_mat = b * a_mat + c * a_mat @ a_mat
+        x = a * x + b_mat @ x
+    return x.T if transposed else x
 
 class Muon(torch.optim.Optimizer):
-    def __init__(self, params, lr: float, momentum: float, backend_steps: int, nesterov: bool = True):
-        super().__init__(
-            params,
-            dict(lr=lr, momentum=momentum, backend_steps=backend_steps, nesterov=nesterov),
-        )
+    def __init__(self, params: Iterable[Tensor], lr: float, momentum: float = 0.95, backend_steps: int = 5):
+        super().__init__(params, dict(lr=lr, momentum=momentum, backend_steps=backend_steps))
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -122,11 +416,9 @@ class Muon(torch.optim.Optimizer):
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
-
         distributed = dist.is_available() and dist.is_initialized()
         world_size = dist.get_world_size() if distributed else 1
         rank = dist.get_rank() if distributed else 0
-
         for group in self.param_groups:
             params = group["params"]
             if not params:
@@ -134,58 +426,95 @@ class Muon(torch.optim.Optimizer):
             lr = group["lr"]
             momentum = group["momentum"]
             backend_steps = group["backend_steps"]
-            nesterov = group["nesterov"]
-
-            total_params = sum(int(p.numel()) for p in params)
-            updates_flat = torch.zeros(total_params, device=params[0].device, dtype=torch.bfloat16)
-
-            curr = 0
+            total = sum(int(p.numel()) for p in params)
+            flat = torch.zeros(total, device=params[0].device, dtype=torch.bfloat16)
+            cur = 0
             for i, p in enumerate(params):
-                if i % world_size == rank and p.grad is not None:
+                if p.grad is not None and i % world_size == rank:
                     g = p.grad
                     state = self.state[p]
                     if "momentum_buffer" not in state:
                         state["momentum_buffer"] = torch.zeros_like(g)
                     buf = state["momentum_buffer"]
                     buf.mul_(momentum).add_(g)
-                    if nesterov:
-                        g = g.add(buf, alpha=momentum)
-                    g = zeropower_via_newtonschulz5(g, steps=backend_steps)
-                    # Scale correction from Muon reference implementations.
-                    g *= max(1, g.size(0) / g.size(1)) ** 0.5
-                    updates_flat[curr : curr + p.numel()] = g.reshape(-1)
-                curr += p.numel()
-
+                    upd = g.add(buf, alpha=momentum)
+                    upd = zeropower_via_newtonschulz5(upd, steps=backend_steps)
+                    upd *= max(1.0, upd.size(0) / max(1, upd.size(1))) ** 0.5
+                    flat[cur : cur + p.numel()] = upd.reshape(-1)
+                cur += p.numel()
             if distributed:
-                dist.all_reduce(updates_flat, op=dist.ReduceOp.SUM)
-
-            curr = 0
+                dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+            cur = 0
             for p in params:
-                g = updates_flat[curr : curr + p.numel()].view_as(p).to(dtype=p.dtype)
-                p.add_(g, alpha=-lr)
-                curr += p.numel()
-
+                upd = flat[cur : cur + p.numel()].view_as(p).to(dtype=p.dtype)
+                p.add_(upd, alpha=-lr)
+                cur += p.numel()
         return loss
 
+def load_data_shard(file: Path) -> Tensor:
+    require_dependency("numpy", np)
+    header = np.fromfile(file, dtype="<i4", count=256)
+    if header.size != 256 or int(header[0]) != 20240520 or int(header[1]) != 1:
+        raise ValueError(f"unexpected shard header in {file}")
+    num_tokens = int(header[2])
+    header_bytes = 256 * np.dtype("<i4").itemsize
+    tokens_np = np.fromfile(file, dtype="<u2", count=num_tokens, offset=header_bytes)
+    if tokens_np.size != num_tokens:
+        raise ValueError(f"short read in {file}")
+    return torch.from_numpy(tokens_np.astype(np.uint16, copy=False))
 
-# -----------------------------
-# TOKENIZER-AGNOSTIC EVALUATION SETUP 
-# -----------------------------
-#
-# It's common for small models have a large fraction of their parameters be embeddings, since the 2 * d_model * d_vocab vectors can be gigantic.
-# Instead of locking the tokenizer, we let you bring your own and calculate our validation metrics on the average compression of the validation set.
-# We calculate BPB (bits-per-byte) instead of validation loss, so we need methods to count the number of bits per token in the tokenizer.
-# Note: Submissions that edit the tokenizer will be examined more carefully, since screwing this up might unjustly improve your score.
+class TokenStream:
+    def __init__(self, pattern: str):
+        self.files = [Path(p) for p in sorted(glob.glob(pattern))]
+        if not self.files:
+            raise FileNotFoundError(f"no files found for pattern {pattern}")
+        self.file_idx = 0
+        self.tokens = load_data_shard(self.files[0])
+        self.pos = 0
 
-def build_sentencepiece_luts(
-    sp: spm.SentencePieceProcessor, vocab_size: int, device: torch.device
-) -> tuple[Tensor, Tensor, Tensor]:
-    sp_vocab_size = int(sp.vocab_size())
-    table_size = max(sp_vocab_size, vocab_size)
-    base_bytes_np = np.zeros((table_size,), dtype=np.int16)
-    has_leading_space_np = np.zeros((table_size,), dtype=np.bool_)
-    is_boundary_token_np = np.ones((table_size,), dtype=np.bool_)
-    for token_id in range(sp_vocab_size):
+    def _advance_file(self) -> None:
+        self.file_idx = (self.file_idx + 1) % len(self.files)
+        self.tokens = load_data_shard(self.files[self.file_idx])
+        self.pos = 0
+
+    def take(self, n: int) -> Tensor:
+        chunks: list[Tensor] = []
+        remaining = n
+        while remaining > 0:
+            available = self.tokens.numel() - self.pos
+            if available <= 0:
+                self._advance_file()
+                continue
+            chunk = min(available, remaining)
+            chunks.append(self.tokens[self.pos : self.pos + chunk])
+            self.pos += chunk
+            remaining -= chunk
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+
+class DistributedTokenLoader:
+    def __init__(self, pattern: str, rank: int, world_size: int, device: torch.device):
+        self.rank = rank
+        self.world_size = world_size
+        self.device = device
+        self.stream = TokenStream(pattern)
+
+    def next_batch(self, global_tokens: int, seq_len: int, grad_accum_steps: int) -> tuple[Tensor, Tensor]:
+        local_tokens = global_tokens // (self.world_size * grad_accum_steps)
+        per_rank_span = local_tokens + 1
+        chunk = self.stream.take(per_rank_span * self.world_size)
+        start = self.rank * per_rank_span
+        local = chunk[start : start + per_rank_span].to(dtype=torch.int64)
+        x = local[:-1].reshape(-1, seq_len)
+        y = local[1:].reshape(-1, seq_len)
+        return x.to(self.device, non_blocking=True), y.to(self.device, non_blocking=True)
+
+def build_sentencepiece_luts(sp, vocab_size: int, device: torch.device) -> tuple[Tensor, Tensor, Tensor]:
+    require_dependency("numpy", np)
+    size = max(int(sp.vocab_size()), vocab_size)
+    base_bytes_np = np.zeros((size,), dtype=np.int16)
+    has_leading_space_np = np.zeros((size,), dtype=np.bool_)
+    is_boundary_token_np = np.ones((size,), dtype=np.bool_)
+    for token_id in range(int(sp.vocab_size())):
         if sp.is_control(token_id) or sp.is_unknown(token_id) or sp.is_unused(token_id):
             continue
         is_boundary_token_np[token_id] = False
@@ -203,21 +532,317 @@ def build_sentencepiece_luts(
         torch.tensor(is_boundary_token_np, dtype=torch.bool, device=device),
     )
 
-
 def load_validation_tokens(pattern: str, seq_len: int) -> Tensor:
     files = [Path(p) for p in sorted(glob.glob(pattern))]
     if not files:
-        raise FileNotFoundError(f"No files found for pattern: {pattern}")
-    # The export pipeline writes the fixed first-50k-doc validation set to fineweb_val_*.
-    tokens = torch.cat([load_data_shard(file) for file in files]).contiguous()
+        raise FileNotFoundError(f"no validation files found for pattern {pattern}")
+    tokens = torch.cat([load_data_shard(f) for f in files]).contiguous()
     usable = ((tokens.numel() - 1) // seq_len) * seq_len
     if usable <= 0:
-        raise ValueError(f"Validation split is too short for TRAIN_SEQ_LEN={seq_len}")
+        raise ValueError(f"validation split is too short for TRAIN_SEQ_LEN={seq_len}")
     return tokens[: usable + 1]
 
+class RMSNorm(nn.Module):
+    def __init__(self, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
 
+    def forward(self, x: Tensor) -> Tensor:
+        return F.rms_norm(x, (x.size(-1),), eps=self.eps)
+
+class Linear(nn.Linear):
+    def forward(self, x: Tensor) -> Tensor:
+        bias = None if self.bias is None else self.bias.to(dtype=x.dtype)
+        return F.linear(x, self.weight.to(dtype=x.dtype), bias)
+
+def apply_rotary(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    half = x.size(-1) // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    return torch.cat((x1 * cos + x2 * sin, x1 * (-sin) + x2 * cos), dim=-1)
+
+class Rotary(nn.Module):
+    def __init__(self, dim: int, base: float = 10_000.0):
+        super().__init__()
+        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._cache: dict[tuple[int, str, int, str], tuple[Tensor, Tensor]] = {}
+
+    def forward(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+        key = (seq_len, device.type, device.index or 0, str(dtype))
+        if key not in self._cache:
+            t = torch.arange(seq_len, device=device, dtype=self.inv_freq.dtype)
+            freqs = torch.outer(t, self.inv_freq.to(device))
+            self._cache[key] = (freqs.cos()[None, None], freqs.sin()[None, None])
+        cos, sin = self._cache[key]
+        return cos.to(dtype=dtype), sin.to(dtype=dtype)
+
+class AttentionCore(nn.Module):
+    def __init__(self, dim: int, num_heads: int, num_kv_heads: int, rope_base: float, qk_gain_init: float):
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError("model_dim must be divisible by num_heads")
+        if num_heads % num_kv_heads != 0:
+            raise ValueError("num_heads must be divisible by num_kv_heads")
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = dim // num_heads
+        kv_dim = num_kv_heads * self.head_dim
+        self.c_q = Linear(dim, dim, bias=False)
+        self.c_k = Linear(dim, kv_dim, bias=False)
+        self.c_v = Linear(dim, kv_dim, bias=False)
+        self.proj = Linear(dim, dim, bias=False)
+        self.proj.weight.data.zero_()
+        self.rotary = Rotary(self.head_dim, base=rope_base)
+        self.q_gain_base = nn.Parameter(torch.full((num_heads,), qk_gain_init, dtype=torch.float32))
+
+    def forward(self, x: Tensor, depth_q_gain: Tensor | None = None) -> Tensor:
+        bsz, seqlen, dim = x.shape
+        q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.c_v(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        q = F.rms_norm(q, (q.size(-1),))
+        k = F.rms_norm(k, (k.size(-1),))
+        cos, sin = self.rotary(seqlen, x.device, q.dtype)
+        q = apply_rotary(q, cos, sin)
+        k = apply_rotary(k, cos, sin)
+        gain = self.q_gain_base if depth_q_gain is None else (self.q_gain_base + depth_q_gain)
+        q = q * gain.to(dtype=q.dtype)[None, :, None, None]
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=(self.num_heads != self.num_kv_heads))
+        y = y.transpose(1, 2).contiguous().reshape(bsz, seqlen, dim)
+        return self.proj(y)
+
+class MLPCore(nn.Module):
+    def __init__(self, dim: int, mlp_mult: int):
+        super().__init__()
+        hidden = mlp_mult * dim
+        self.fc = Linear(dim, hidden, bias=False)
+        self.proj = Linear(hidden, dim, bias=False)
+        self.proj.weight.data.zero_()
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = torch.relu(self.fc(x))
+        return self.proj(x.square())
+
+class BlockCore(nn.Module):
+    def __init__(self, dim: int, num_heads: int, num_kv_heads: int, mlp_mult: int, rope_base: float, qk_gain_init: float):
+        super().__init__()
+        self.attn_norm = RMSNorm()
+        self.mlp_norm = RMSNorm()
+        self.attn = AttentionCore(dim, num_heads, num_kv_heads, rope_base, qk_gain_init)
+        self.mlp = MLPCore(dim, mlp_mult)
+
+    def forward(
+        self,
+        x: Tensor,
+        q_gain: Tensor | None = None,
+        attn_scale: Tensor | None = None,
+        mlp_scale: Tensor | None = None,
+    ) -> Tensor:
+        attn_out = self.attn(self.attn_norm(x), q_gain)
+        if attn_scale is None:
+            x = x + attn_out
+        else:
+            x = x + attn_scale.to(dtype=x.dtype)[None, None, :] * attn_out
+        mlp_out = self.mlp(self.mlp_norm(x))
+        if mlp_scale is None:
+            x = x + mlp_out
+        else:
+            x = x + mlp_scale.to(dtype=x.dtype)[None, None, :] * mlp_out
+        return x
+
+class BaselineGPT(nn.Module):
+    def __init__(self, cfg: H):
+        super().__init__()
+        self.cfg = cfg
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.model_dim)
+        self.blocks = nn.ModuleList([
+            BlockCore(cfg.model_dim, cfg.num_heads, cfg.num_kv_heads, cfg.mlp_mult, cfg.rope_base, cfg.qk_gain_init)
+            for _ in range(cfg.num_layers)
+        ])
+        self.final_norm = RMSNorm()
+        self.lm_head = None if cfg.tie_embeddings else Linear(cfg.model_dim, cfg.vocab_size, bias=False)
+        if self.lm_head is not None:
+            self.lm_head.weight.data.zero_()
+        nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.25)
+
+    def hidden_states(self, input_ids: Tensor) -> Tensor:
+        x = self.tok_emb(input_ids)
+        x = F.rms_norm(x, (x.size(-1),))
+        for block in self.blocks:
+            x = block(x)
+        return self.final_norm(x)
+
+    def logits_from_hidden(self, hidden: Tensor) -> Tensor:
+        if self.cfg.tie_embeddings:
+            logits_proj = F.linear(hidden, self.tok_emb.weight)
+        else:
+            assert self.lm_head is not None
+            logits_proj = self.lm_head(hidden)
+        return self.cfg.logit_softcap * torch.tanh(logits_proj / self.cfg.logit_softcap)
+
+    def forward(self, input_ids: Tensor, target_ids: Tensor, use_fake_quant: bool = False) -> tuple[Tensor, Tensor]:
+        del use_fake_quant
+        hidden = self.hidden_states(input_ids)
+        logits = self.logits_from_hidden(hidden)
+        loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), target_ids.reshape(-1), reduction="mean")
+        return loss, hidden.detach()
+
+class RecurrentGPT(nn.Module):
+    def __init__(self, cfg: H):
+        super().__init__()
+        self.cfg = cfg
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.model_dim)
+        self.blocks = nn.ModuleList([
+            BlockCore(cfg.model_dim, cfg.num_heads, cfg.num_kv_heads, cfg.mlp_mult, cfg.rope_base, cfg.qk_gain_init)
+            for _ in range(cfg.unique_blocks)
+        ])
+        l_count, dim, head_count = cfg.effective_layers, cfg.model_dim, cfg.num_heads
+        self.attn_scales = nn.Parameter(torch.ones(l_count, dim, dtype=torch.float32))
+        self.mlp_scales = nn.Parameter(torch.ones(l_count, dim, dtype=torch.float32))
+        self.resid_mixes = nn.Parameter(torch.stack((torch.ones(l_count, dim), torch.zeros(l_count, dim)), dim=1).float())
+        self.q_gains = nn.Parameter(torch.zeros(l_count, head_count, dtype=torch.float32))
+        self.skip_weights = nn.Parameter(torch.ones(max(1, l_count // 2), dim, dtype=torch.float32))
+        self.final_norm = RMSNorm()
+        self.lm_head = None if cfg.tie_embeddings else Linear(cfg.model_dim, cfg.vocab_size, bias=False)
+        if self.lm_head is not None:
+            self.lm_head.weight.data.zero_()
+        nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.25)
+
+    def _adapter(self, depth: int) -> dict[str, Tensor]:
+        return {
+            "attn_scale": self.attn_scales[depth],
+            "mlp_scale": self.mlp_scales[depth],
+            "resid_mix": self.resid_mixes[depth],
+            "q_gain": self.q_gains[depth],
+        }
+
+    def hidden_states(self, input_ids: Tensor) -> Tensor:
+        x = self.tok_emb(input_ids)
+        x = F.rms_norm(x, (x.size(-1),))
+        x0 = x
+        skips: list[Tensor] = []
+        total = self.cfg.effective_layers
+        enc = total // 2
+        for depth in range(enc):
+            adapter = self._adapter(depth)
+            mix = adapter["resid_mix"].to(dtype=x.dtype)
+            x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
+            block = self.blocks[depth % self.cfg.unique_blocks]
+            x = block(x, q_gain=adapter["q_gain"], attn_scale=adapter["attn_scale"], mlp_scale=adapter["mlp_scale"])
+            skips.append(x)
+        for depth in range(enc, total):
+            if skips:
+                skip_idx = min(depth - enc, self.skip_weights.size(0) - 1)
+                x = x + self.skip_weights[skip_idx].to(dtype=x.dtype)[None, None, :] * skips.pop()
+            adapter = self._adapter(depth)
+            mix = adapter["resid_mix"].to(dtype=x.dtype)
+            x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
+            block = self.blocks[depth % self.cfg.unique_blocks]
+            x = block(x, q_gain=adapter["q_gain"], attn_scale=adapter["attn_scale"], mlp_scale=adapter["mlp_scale"])
+        return self.final_norm(x)
+
+    def logits_from_hidden(self, hidden: Tensor) -> Tensor:
+        if self.cfg.tie_embeddings:
+            logits_proj = F.linear(hidden, self.tok_emb.weight)
+        else:
+            assert self.lm_head is not None
+            logits_proj = self.lm_head(hidden)
+        return self.cfg.logit_softcap * torch.tanh(logits_proj / self.cfg.logit_softcap)
+
+    def forward(self, input_ids: Tensor, target_ids: Tensor, use_fake_quant: bool = False) -> tuple[Tensor, Tensor]:
+        with fake_int4_context(self, enabled=use_fake_quant, clip_percentile=self.cfg.fake_int4_clip_percentile):
+            hidden = self.hidden_states(input_ids)
+            logits = self.logits_from_hidden(hidden)
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), target_ids.reshape(-1), reduction="mean")
+        return loss, hidden.detach()
+
+
+class _FakeQuantPatcher:
+    def __init__(self, model: nn.Module, enabled: bool, clip_percentile: float):
+        self.model = model
+        self.enabled = enabled
+        self.clip_q = clip_percentile / 100.0
+        self._originals: list[tuple[nn.Parameter, Tensor]] = []
+
+    def _fake_quant_weight(self, w: Tensor) -> Tensor:
+        if w.ndim != 2:
+            return w
+        t = w.float()
+        clip_abs = torch.quantile(t.abs(), self.clip_q, dim=1, keepdim=True).clamp_min(1e-6)
+        scale = clip_abs / 7.0
+        q = torch.clamp(torch.round(t / scale), -7, 7)
+        deq = q * scale
+        return w + (deq.to(dtype=w.dtype) - w).detach()
+
+    def __enter__(self):
+        if not self.enabled:
+            return self
+        with torch.no_grad():
+            for mod in self.model.modules():
+                if isinstance(mod, Linear):
+                    self._originals.append((mod.weight, mod.weight.data))
+                    mod.weight.data = self._fake_quant_weight(mod.weight.data)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if not self.enabled:
+            return False
+        with torch.no_grad():
+            for p, orig in self._originals:
+                p.data = orig
+        self._originals.clear()
+        return False
+
+def fake_int4_context(model: nn.Module, enabled: bool, clip_percentile: float):
+    return _FakeQuantPatcher(model, enabled=enabled, clip_percentile=clip_percentile)
+
+class ContinuousCache:
+    def __init__(self, window: int, theta: float, lam: float, vocab_size: int, device: torch.device):
+        self.window = int(window)
+        self.theta = float(theta)
+        self.lam = float(lam)
+        self.vocab_size = int(vocab_size)
+        self.device = device
+        self.keys: list[Tensor] = []
+        self.targets: list[Tensor] = []
+
+    def reset(self) -> None:
+        self.keys.clear()
+        self.targets.clear()
+
+    def mix(self, base_logits: Tensor, hidden: Tensor) -> Tensor:
+        if self.lam <= 0.0 or not self.keys:
+            return F.log_softmax(base_logits, dim=-1)
+        k = torch.cat(self.keys, dim=0)
+        t = torch.cat(self.targets, dim=0)
+        q = hidden.reshape(-1, hidden.size(-1))
+        attn = self.theta * (q @ F.normalize(k, dim=-1).T)
+        attn = attn.float()
+        p_cache = torch.zeros(q.size(0), self.vocab_size, device=q.device, dtype=torch.float32)
+        p_cache.scatter_add_(1, t[None, :].expand(q.size(0), -1), F.softmax(attn, dim=-1))
+        p_base = F.softmax(base_logits.reshape(-1, base_logits.size(-1)).float(), dim=-1)
+        p = (1.0 - self.lam) * p_base + self.lam * p_cache.clamp_min(1e-9)
+        return torch.log(p.clamp_min(1e-9))
+
+    def update(self, hidden: Tensor, targets: Tensor) -> None:
+        h = F.normalize(hidden.reshape(-1, hidden.size(-1)).detach(), dim=-1)
+        t = targets.reshape(-1).detach()
+        self.keys.append(h)
+        self.targets.append(t)
+        total = sum(x.size(0) for x in self.targets)
+        while total > self.window:
+            drop = min(total - self.window, self.targets[0].size(0))
+            self.keys[0] = self.keys[0][drop:]
+            self.targets[0] = self.targets[0][drop:]
+            if self.targets[0].numel() == 0:
+                self.keys.pop(0)
+                self.targets.pop(0)
+            total = sum(x.size(0) for x in self.targets)
+
+
+@torch.no_grad()
 def eval_val(
-    args: Hyperparameters,
+    cfg: H,
     model: nn.Module,
     rank: int,
     world_size: int,
@@ -228,758 +853,493 @@ def eval_val(
     has_leading_space_lut: Tensor,
     is_boundary_token_lut: Tensor,
 ) -> tuple[float, float]:
-    # Validation computes two metrics:
-    # - val_loss: token cross-entropy (natural log)
-    # - val_bpb: tokenizer-agnostic compression metric used by the challenge
-    local_batch_tokens = args.val_batch_size // (world_size * grad_accum_steps)
-    if local_batch_tokens < args.train_seq_len:
-        raise ValueError(
-            "VAL_BATCH_SIZE must provide at least one sequence per rank; "
-            f"got VAL_BATCH_SIZE={args.val_batch_size}, WORLD_SIZE={world_size}, "
-            f"GRAD_ACCUM_STEPS={grad_accum_steps}, TRAIN_SEQ_LEN={args.train_seq_len}"
-        )
-    local_batch_seqs = local_batch_tokens // args.train_seq_len
-    total_seqs = (val_tokens.numel() - 1) // args.train_seq_len
+    model.eval()
+    local_batch_tokens = cfg.val_batch_size // (world_size * grad_accum_steps)
+    local_batch_seqs = local_batch_tokens // cfg.train_seq_len
+    total_seqs = (val_tokens.numel() - 1) // cfg.train_seq_len
     seq_start = (total_seqs * rank) // world_size
     seq_end = (total_seqs * (rank + 1)) // world_size
     val_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
     val_token_count = torch.zeros((), device=device, dtype=torch.float64)
     val_byte_count = torch.zeros((), device=device, dtype=torch.float64)
+    cache = (
+        ContinuousCache(cfg.cache_window, cfg.cache_theta, cfg.cache_lambda, cfg.vocab_size, device)
+        if cfg.enable_cache_eval
+        else None
+    )
 
-    model.eval()
-    with torch.inference_mode():
-        for batch_seq_start in range(seq_start, seq_end, local_batch_seqs):
-            batch_seq_end = min(batch_seq_start + local_batch_seqs, seq_end)
-            raw_start = batch_seq_start * args.train_seq_len
-            raw_end = batch_seq_end * args.train_seq_len + 1
-            local = val_tokens[raw_start:raw_end].to(device=device, dtype=torch.int64, non_blocking=True)
-            x = local[:-1].reshape(-1, args.train_seq_len)
-            y = local[1:].reshape(-1, args.train_seq_len)
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-                batch_loss = model(x, y).detach()
-            batch_token_count = float(y.numel())
-            val_loss_sum += batch_loss.to(torch.float64) * batch_token_count
-            val_token_count += batch_token_count
-            prev_ids = x.reshape(-1)
-            tgt_ids = y.reshape(-1)
-            token_bytes = base_bytes_lut[tgt_ids].to(dtype=torch.int16)
-            token_bytes += (has_leading_space_lut[tgt_ids] & ~is_boundary_token_lut[prev_ids]).to(dtype=torch.int16)
-            val_byte_count += token_bytes.to(torch.float64).sum()
+    for start_seq in range(seq_start, seq_end, local_batch_seqs):
+        end_seq = min(start_seq + local_batch_seqs, seq_end)
+        i0 = start_seq * cfg.train_seq_len
+        i1 = end_seq * cfg.train_seq_len + 1
+        chunk = val_tokens[i0:i1].to(device=device, dtype=torch.int64, non_blocking=True)
+        x = chunk[:-1].reshape(-1, cfg.train_seq_len)
+        y = chunk[1:].reshape(-1, cfg.train_seq_len)
+
+        hidden = model.hidden_states(x)
+        logits = model.logits_from_hidden(hidden)
+        if cache is not None:
+            log_probs = cache.mix(logits, hidden)
+            cache.update(hidden, y)
+            nll = -log_probs.gather(1, y.reshape(-1, 1)).sum()
+        else:
+            nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), y.reshape(-1), reduction="sum")
+        val_loss_sum += nll.to(torch.float64)
+        val_token_count += float(y.numel())
+        tgt = y.reshape(-1)
+        prev = x.reshape(-1)
+        token_bytes = base_bytes_lut[tgt].to(dtype=torch.int16)
+        token_bytes += (has_leading_space_lut[tgt] & ~is_boundary_token_lut[prev]).to(dtype=torch.int16)
+        val_byte_count += token_bytes.to(torch.float64).sum()
 
     if dist.is_available() and dist.is_initialized():
         dist.all_reduce(val_loss_sum, op=dist.ReduceOp.SUM)
         dist.all_reduce(val_token_count, op=dist.ReduceOp.SUM)
         dist.all_reduce(val_byte_count, op=dist.ReduceOp.SUM)
-
     val_loss = val_loss_sum / val_token_count
     bits_per_token = val_loss.item() / math.log(2.0)
     tokens_per_byte = val_token_count.item() / val_byte_count.item()
     model.train()
     return float(val_loss.item()), float(bits_per_token * tokens_per_byte)
 
-# -----------------------------
-# POST-TRAINING QUANTIZATION
-# -----------------------------
-#
-# It's silly to export our model, which is trained in bf16 and fp32, at that same precision.
-# Instead, we get approximately the same model (with a small hit) by quantizing the model to int8 & zlib compressing.
-# We can then decompress the model and run in higher precision for evaluation, after closing in under the size limit.
+def pack_int4(q: Tensor) -> Tensor:
+    u = (q + 8).to(torch.uint8).reshape(-1)
+    if u.numel() % 2 == 1:
+        u = torch.cat([u, torch.zeros(1, dtype=torch.uint8)])
+    lo = u[0::2]
+    hi = u[1::2]
+    return (lo | (hi << 4)).contiguous()
 
-CONTROL_TENSOR_NAME_PATTERNS = tuple(
-    pattern
-    for pattern in os.environ.get(
-        "CONTROL_TENSOR_NAME_PATTERNS",
-        "attn_scale,attn_scales,mlp_scale,mlp_scales,resid_mix,resid_mixes,q_gain,skip_weight,skip_weights",
-    ).split(",")
-    if pattern
-)
-INT8_KEEP_FLOAT_FP32_NAME_PATTERNS = tuple(
-    pattern
-    for pattern in os.environ.get(
-        "INT8_KEEP_FLOAT_FP32_NAME_PATTERNS",
-        ",".join(CONTROL_TENSOR_NAME_PATTERNS),
-    ).split(",")
-    if pattern
-)
-INT8_KEEP_FLOAT_MAX_NUMEL = 65_536
-INT8_KEEP_FLOAT_STORE_DTYPE = torch.float16
-INT8_PER_ROW_SCALE_DTYPE = torch.float16
-INT8_CLIP_PERCENTILE = 99.99984
-INT8_CLIP_Q = INT8_CLIP_PERCENTILE / 100.0
 
-def tensor_nbytes(t: Tensor) -> int:
-    return int(t.numel()) * int(t.element_size())
+def unpack_int4(packed: Tensor, numel: int) -> Tensor:
+    u = packed.reshape(-1)
+    out = torch.empty(u.numel() * 2, dtype=torch.int8)
+    out[0::2] = (u & 0x0F).to(torch.int8) - 8
+    out[1::2] = ((u >> 4) & 0x0F).to(torch.int8) - 8
+    return out[:numel]
 
-def keep_float_tensor(name: str, t: Tensor, passthrough_orig_dtypes: dict[str, str]) -> Tensor:
-    if any(pattern in name for pattern in INT8_KEEP_FLOAT_FP32_NAME_PATTERNS):
-        return t.float().contiguous()
-    if t.dtype in {torch.float32, torch.bfloat16}:
-        passthrough_orig_dtypes[name] = str(t.dtype).removeprefix("torch.")
-        return t.to(dtype=INT8_KEEP_FLOAT_STORE_DTYPE).contiguous()
-    return t
 
-def quantize_float_tensor(t: Tensor) -> tuple[Tensor, Tensor]:
-    t32 = t.float()
-    if t32.ndim == 2:
-        # Matrices get one scale per row, which usually tracks output-channel
-        # ranges much better than a single tensor-wide scale.
-        clip_abs = (
-            torch.quantile(t32.abs(), INT8_CLIP_Q, dim=1)
-            if t32.numel()
-            else torch.empty((t32.shape[0],), dtype=torch.float32)
-        )
-        clipped = torch.maximum(torch.minimum(t32, clip_abs[:, None]), -clip_abs[:, None])
-        scale = (clip_abs / 127.0).clamp_min(1.0 / 127.0)
-        q = torch.clamp(torch.round(clipped / scale[:, None]), -127, 127).to(torch.int8).contiguous()
-        return q, scale.to(dtype=INT8_PER_ROW_SCALE_DTYPE).contiguous()
+def quantize_rowwise_int4(t: Tensor, clip_percentile: float) -> tuple[Tensor, Tensor]:
+    t32 = t.float().contiguous()
+    if t32.ndim != 2:
+        raise ValueError("rowwise int4 quantization expects a 2D tensor")
+    clip_abs = torch.quantile(t32.abs(), clip_percentile / 100.0, dim=1).clamp_min(1e-6)
+    scale = clip_abs / 7.0
+    q = torch.clamp(torch.round(t32 / scale[:, None]), -7, 7).to(torch.int8).contiguous()
+    return q, scale.to(torch.float16).contiguous()
 
-    # Vectors / scalars use a simpler per-tensor scale.
-    clip_abs = float(torch.quantile(t32.abs().flatten(), INT8_CLIP_Q).item()) if t32.numel() else 0.0
-    scale = torch.tensor(clip_abs / 127.0 if clip_abs > 0 else 1.0, dtype=torch.float32)
-    q = torch.clamp(torch.round(torch.clamp(t32, -clip_abs, clip_abs) / scale), -127, 127).to(torch.int8).contiguous()
-    return q, scale
 
-def quantize_state_dict_int8(state_dict: dict[str, Tensor]):
-    # Single supported clean-script export format:
-    # - per-row int8 for 2D float tensors
-    # - per-tensor int8 for other float tensors
-    # - exact passthrough for non-floats
-    # - passthrough for small float tensors, stored as fp16 to save bytes
+def quantize_state_dict_int4(state_dict: dict[str, Tensor], cfg: H) -> dict[str, object]:
     quantized: dict[str, Tensor] = {}
     scales: dict[str, Tensor] = {}
-    dtypes: dict[str, str] = {}
-    passthrough: dict[str, Tensor] = {}
-    passthrough_orig_dtypes: dict[str, str] = {}
-    qmeta: dict[str, dict[str, object]] = {}
-    stats = dict.fromkeys(
-        ("param_count", "num_tensors", "num_float_tensors", "num_nonfloat_tensors", "baseline_tensor_bytes", "int8_payload_bytes"),
-        0,
-    )
-
+    shapes: dict[str, tuple[int, ...]] = {}
+    fp16_passthrough: dict[str, Tensor] = {}
+    dtype_tags: dict[str, str] = {}
     for name, tensor in state_dict.items():
-        t = tensor.detach().to("cpu").contiguous()
-        stats["param_count"] += int(t.numel())
-        stats["num_tensors"] += 1
-        stats["baseline_tensor_bytes"] += tensor_nbytes(t)
-
-        if not t.is_floating_point():
-            stats["num_nonfloat_tensors"] += 1
-            passthrough[name] = t
-            stats["int8_payload_bytes"] += tensor_nbytes(t)
+        t = tensor.detach().cpu().contiguous()
+        if not t.is_floating_point() or t.numel() <= cfg.int4_keep_fp16_max_numel or t.ndim != 2:
+            fp16_passthrough[name] = t.half() if t.is_floating_point() else t
+            dtype_tags[name] = str(t.dtype).replace("torch.", "")
+            shapes[name] = tuple(t.shape)
             continue
-
-        # Small float tensors are cheap enough to keep directly. We still downcast
-        # fp32/bf16 passthrough tensors to fp16 so metadata does not dominate size.
-        if t.numel() <= INT8_KEEP_FLOAT_MAX_NUMEL:
-            kept = keep_float_tensor(name, t, passthrough_orig_dtypes)
-            passthrough[name] = kept
-            stats["int8_payload_bytes"] += tensor_nbytes(kept)
-            continue
-
-        stats["num_float_tensors"] += 1
-        q, s = quantize_float_tensor(t)
-        if s.ndim > 0:
-            qmeta[name] = {"scheme": "per_row", "axis": 0}
-        quantized[name] = q
+        q, s = quantize_rowwise_int4(t, cfg.int4_clip_percentile)
+        quantized[name] = pack_int4(q)
         scales[name] = s
-        dtypes[name] = str(t.dtype).removeprefix("torch.")
-        stats["int8_payload_bytes"] += tensor_nbytes(q) + tensor_nbytes(s)
-
-    obj: dict[str, object] = {
-        "__quant_format__": "int8_clean_per_row_v1",
+        shapes[name] = tuple(t.shape)
+        dtype_tags[name] = str(t.dtype).replace("torch.", "")
+    return {
         "quantized": quantized,
         "scales": scales,
-        "dtypes": dtypes,
-        "passthrough": passthrough,
+        "shapes": shapes,
+        "fp16_passthrough": fp16_passthrough,
+        "dtype_tags": dtype_tags,
     }
-    if qmeta:
-        obj["qmeta"] = qmeta
-    if passthrough_orig_dtypes:
-        obj["passthrough_orig_dtypes"] = passthrough_orig_dtypes
-    return obj, stats
 
-def dequantize_state_dict_int8(obj: dict[str, object]) -> dict[str, Tensor]:
+
+def dequantize_state_dict_int4(obj: dict[str, object]) -> dict[str, Tensor]:
     out: dict[str, Tensor] = {}
-    qmeta = obj.get("qmeta", {})
-    passthrough_orig_dtypes = obj.get("passthrough_orig_dtypes", {})
-    for name, q in obj["quantized"].items():
-        dtype = getattr(torch, obj["dtypes"][name])
+    for name, packed in obj["quantized"].items():
+        shape = tuple(obj["shapes"][name])
+        numel = math.prod(shape)
+        q = unpack_int4(packed, numel).view(*shape)
         s = obj["scales"][name]
-        if qmeta.get(name, {}).get("scheme") == "per_row" or s.ndim > 0:
-            s = s.to(dtype=torch.float32)
-            # Broadcast the saved row scale back across trailing dimensions.
-            out[name] = (q.float() * s.view(q.shape[0], *([1] * (q.ndim - 1)))).to(dtype=dtype).contiguous()
-        else:
-            scale = float(s.item())
-            out[name] = (q.float() * scale).to(dtype=dtype).contiguous()
-    for name, t in obj["passthrough"].items():
-        # Restore small tensors, undoing the temporary fp16 storage cast if needed.
-        out_t = t.detach().to("cpu").contiguous()
-        orig_dtype = passthrough_orig_dtypes.get(name)
-        if isinstance(orig_dtype, str):
-            out_t = out_t.to(dtype=getattr(torch, orig_dtype)).contiguous()
-        out[name] = out_t
+        out[name] = (q.float() * s.view(shape[0], 1)).to(dtype=getattr(torch, obj["dtype_tags"][name]))
+    for name, tensor in obj["fp16_passthrough"].items():
+        out[name] = tensor.to(dtype=getattr(torch, obj["dtype_tags"][name]))
     return out
 
 
-# -----------------------------
-# DATA LOADING 
-# -----------------------------
-
-def load_data_shard(file: Path) -> Tensor:
-    header_bytes = 256 * np.dtype("<i4").itemsize
-    token_bytes = np.dtype("<u2").itemsize
-    header = np.fromfile(file, dtype="<i4", count=256)
-    # SHARD HEADER INTS & SHARD_MAGIC
-    if header.size != 256 or int(header[0]) != 20240520 or int(header[1]) != 1:
-        raise ValueError(f"Unexpected shard header for {file}")
-    num_tokens = int(header[2])
-    expected_size = header_bytes + num_tokens * token_bytes
-    if file.stat().st_size != expected_size:
-        raise ValueError(f"Shard size mismatch for {file}: expected {expected_size} bytes")
-    tokens_np = np.fromfile(file, dtype="<u2", count=num_tokens, offset=header_bytes)
-    if tokens_np.size != num_tokens:
-        raise ValueError(f"Short read for {file}")
-    return torch.from_numpy(tokens_np.astype(np.uint16, copy=False))
+def serialize_quantized_state(obj: dict[str, object]) -> bytes:
+    buf = io.BytesIO()
+    torch.save(obj, buf)
+    return zlib.compress(buf.getvalue(), level=9)
 
 
-class TokenStream:
-    # Reads shards sequentially and wraps around forever. The training loop therefore
-    # has deterministic, simple streaming behavior with no sampling or workers.
-    def __init__(self, pattern: str):
-        self.files = [Path(p) for p in sorted(glob.glob(pattern))]
-        if not self.files:
-            raise FileNotFoundError(f"No files found for pattern: {pattern}")
-        self.file_idx = 0
-        self.tokens = load_data_shard(self.files[0])
-        self.pos = 0
-
-    def _advance_file(self) -> None:
-        self.file_idx = (self.file_idx + 1) % len(self.files)
-        self.tokens = load_data_shard(self.files[self.file_idx])
-        self.pos = 0
-
-    def take(self, n: int) -> Tensor:
-        chunks: list[Tensor] = []
-        remaining = n
-        while remaining > 0:
-            avail = self.tokens.numel() - self.pos
-            if avail <= 0:
-                self._advance_file()
-                continue
-            k = min(remaining, avail)
-            chunks.append(self.tokens[self.pos : self.pos + k])
-            self.pos += k
-            remaining -= k
-        return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+def serialize_raw_state_dict(state_dict: dict[str, Tensor]) -> bytes:
+    buf = io.BytesIO()
+    torch.save(state_dict, buf)
+    return zlib.compress(buf.getvalue(), level=9)
 
 
-class DistributedTokenLoader:
-    # Each call consumes a contiguous chunk from the shared token stream, then slices out
-    # one disjoint span per rank. The extra "+1" token lets us build (x, y) by shifting.
-    def __init__(self, pattern: str, rank: int, world_size: int, device: torch.device):
-        self.rank = rank
-        self.world_size = world_size
-        self.device = device
-        self.stream = TokenStream(pattern)
-
-    def next_batch(self, global_tokens: int, seq_len: int, grad_accum_steps: int) -> tuple[Tensor, Tensor]:
-        local_tokens = global_tokens // (self.world_size * grad_accum_steps)
-        per_rank_span = local_tokens + 1
-        chunk = self.stream.take(per_rank_span * self.world_size)
-        start = self.rank * per_rank_span
-        local = chunk[start : start + per_rank_span].to(dtype=torch.int64)
-        x = local[:-1].reshape(-1, seq_len)
-        y = local[1:].reshape(-1, seq_len)
-        return x.to(self.device, non_blocking=True), y.to(self.device, non_blocking=True)
-
-# -----------------------------
-# TRANSFORMER MODULES
-# -----------------------------
-
-class RMSNorm(nn.Module):
-    def __init__(self, eps: float | None = None):
-        super().__init__()
-        self.eps = eps
-
-    def forward(self, x: Tensor) -> Tensor:
-        return F.rms_norm(x, (x.size(-1),), eps=self.eps)
-
-
-class CastedLinear(nn.Linear):
-    # Keep weights in fp32 for optimizer/state quality, cast at matmul time for bf16 compute.
-    def forward(self, x: Tensor) -> Tensor:
-        bias = self.bias.to(x.dtype) if self.bias is not None else None
-        return F.linear(x, self.weight.to(x.dtype), bias)
-
-
-def restore_low_dim_params_to_fp32(module: nn.Module) -> None:
-    # Keep small/control parameters in fp32 even when the model body runs in bf16.
-    with torch.no_grad():
-        for name, param in module.named_parameters():
-            if (param.ndim < 2 or any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)) and param.dtype != torch.float32:
-                param.data = param.data.float()
-
-
-class Rotary(nn.Module):
-    # Caches cos/sin tables per sequence length on the current device.
-    def __init__(self, dim: int, base: float = 10000.0):
-        super().__init__()
-        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self._seq_len_cached = 0
-        self._cos_cached: Tensor | None = None
-        self._sin_cached: Tensor | None = None
-
-    def forward(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
-        if (
-            self._cos_cached is None
-            or self._sin_cached is None
-            or self._seq_len_cached != seq_len
-            or self._cos_cached.device != device
-        ):
-            t = torch.arange(seq_len, device=device, dtype=self.inv_freq.dtype)
-            freqs = torch.outer(t, self.inv_freq.to(device))
-            self._cos_cached = freqs.cos()[None, None, :, :]
-            self._sin_cached = freqs.sin()[None, None, :, :]
-            self._seq_len_cached = seq_len
-        return self._cos_cached.to(dtype=dtype), self._sin_cached.to(dtype=dtype)
-
-
-def apply_rotary_emb(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-    half = x.size(-1) // 2
-    x1, x2 = x[..., :half], x[..., half:]
-    return torch.cat((x1 * cos + x2 * sin, x1 * (-sin) + x2 * cos), dim=-1)
-
-
-class CausalSelfAttention(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        num_kv_heads: int,
-        rope_base: float,
-        qk_gain_init: float,
-    ):
-        super().__init__()
-        if dim % num_heads != 0:
-            raise ValueError("model_dim must be divisible by num_heads")
-        if num_heads % num_kv_heads != 0:
-            raise ValueError("num_heads must be divisible by num_kv_heads")
-        self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads
-        self.head_dim = dim // num_heads
-        if self.head_dim % 2 != 0:
-            raise ValueError("head_dim must be even for RoPE")
-        kv_dim = self.num_kv_heads * self.head_dim
-        self.c_q = CastedLinear(dim, dim, bias=False)
-        self.c_k = CastedLinear(dim, kv_dim, bias=False)
-        self.c_v = CastedLinear(dim, kv_dim, bias=False)
-        self.proj = CastedLinear(dim, dim, bias=False)
-        self.proj._zero_init = True
-        self.q_gain = nn.Parameter(torch.full((num_heads,), qk_gain_init, dtype=torch.float32))
-        self.rotary = Rotary(self.head_dim, base=rope_base)
-
-    def forward(self, x: Tensor) -> Tensor:
-        bsz, seqlen, dim = x.shape
-        q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.c_v(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        q = F.rms_norm(q, (q.size(-1),))
-        k = F.rms_norm(k, (k.size(-1),))
-        cos, sin = self.rotary(seqlen, x.device, q.dtype)
-        q = apply_rotary_emb(q, cos, sin)
-        k = apply_rotary_emb(k, cos, sin)
-        q = q * self.q_gain.to(dtype=q.dtype)[None, :, None, None]
-        y = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=None,
-            is_causal=True,
-            enable_gqa=(self.num_kv_heads != self.num_heads),
+def export_state_dict(state_dict: dict[str, Tensor], cfg: H) -> tuple[bytes, dict[str, Tensor], str]:
+    if cfg.export_mode == "int4":
+        quantized_obj = quantize_state_dict_int4(state_dict, cfg)
+        blob = serialize_quantized_state(quantized_obj)
+        restored = dequantize_state_dict_int4(
+            torch.load(io.BytesIO(zlib.decompress(blob)), map_location="cpu")
         )
-        y = y.transpose(1, 2).contiguous().reshape(bsz, seqlen, dim)
-        return self.proj(y)
+        return blob, restored, "int4_zlib"
+    blob = serialize_raw_state_dict(state_dict)
+    restored = torch.load(io.BytesIO(zlib.decompress(blob)), map_location="cpu")
+    return blob, restored, "raw_zlib"
 
 
-class MLP(nn.Module):
-    # relu^2 MLP from the original modded-nanogpt setup
-    def __init__(self, dim: int, mlp_mult: int):
-        super().__init__()
-        hidden = mlp_mult * dim
-        self.fc = CastedLinear(dim, hidden, bias=False)
-        self.proj = CastedLinear(hidden, dim, bias=False)
-        self.proj._zero_init = True
-
-    def forward(self, x: Tensor) -> Tensor:
-        x = torch.relu(self.fc(x))
-        return self.proj(x.square())
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    if np is not None:
+        np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
 
-class Block(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        num_heads: int,
-        num_kv_heads: int,
-        mlp_mult: int,
-        rope_base: float,
-        qk_gain_init: float,
-    ):
-        super().__init__()
-        self.attn_norm = RMSNorm()
-        self.mlp_norm = RMSNorm()
-        self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, qk_gain_init)
-        self.mlp = MLP(dim, mlp_mult)
-        self.attn_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
-        self.mlp_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
-        self.resid_mix = nn.Parameter(torch.stack((torch.ones(dim), torch.zeros(dim))).float())
-
-    def forward(self, x: Tensor, x0: Tensor) -> Tensor:
-        mix = self.resid_mix.to(dtype=x.dtype)
-        x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
-        attn_out = self.attn(self.attn_norm(x))
-        x = x + self.attn_scale.to(dtype=x.dtype)[None, None, :] * attn_out
-        x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
-        return x
+def build_model(cfg: H) -> nn.Module:
+    if cfg.use_recurrent_arch:
+        return RecurrentGPT(cfg)
+    return BaselineGPT(cfg)
 
 
-class GPT(nn.Module):
-    def __init__(
-        self,
-        vocab_size: int,
-        num_layers: int,
-        model_dim: int,
-        num_heads: int,
-        num_kv_heads: int,
-        mlp_mult: int,
-        tie_embeddings: bool,
-        tied_embed_init_std: float,
-        logit_softcap: float,
-        rope_base: float,
-        qk_gain_init: float,
-    ):
-        super().__init__()
-        if logit_softcap <= 0.0:
-            raise ValueError(f"logit_softcap must be positive, got {logit_softcap}")
-        self.tie_embeddings = tie_embeddings
-        self.tied_embed_init_std = tied_embed_init_std
-        self.logit_softcap = logit_softcap
-        self.tok_emb = nn.Embedding(vocab_size, model_dim)
-        self.num_encoder_layers = num_layers // 2
-        self.num_decoder_layers = num_layers - self.num_encoder_layers
-        self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
-        self.skip_weights = nn.Parameter(torch.ones(self.num_skip_weights, model_dim, dtype=torch.float32))
-        self.blocks = nn.ModuleList(
-            [
-                Block(
-                    model_dim,
-                    num_heads,
-                    num_kv_heads,
-                    mlp_mult,
-                    rope_base,
-                    qk_gain_init,
-                )
-                for i in range(num_layers)
-            ]
+def cast_model_parameters(model: nn.Module) -> None:
+    for name, p in model.named_parameters():
+        if p.ndim < 2 or any(fragment in name for fragment in CONTROL_NAME_FRAGMENTS):
+            p.data = p.data.float()
+
+
+def lr_for(step: int, cfg: H, base_lr: float) -> float:
+    if step < cfg.warmup_steps:
+        return base_lr * (step + 1) / max(1, cfg.warmup_steps)
+    if cfg.warmdown_iters > 0 and step > cfg.iterations - cfg.warmdown_iters:
+        frac = (step - (cfg.iterations - cfg.warmdown_iters)) / max(1, cfg.warmdown_iters)
+        return base_lr * max(0.05, 1.0 - frac)
+    return base_lr
+
+
+def apply_lrs(opts: list[torch.optim.Optimizer], cfg: H, step: int) -> None:
+    base_lrs = [cfg.embed_lr, cfg.matrix_lr, cfg.scalar_lr]
+    for opt, base_lr in zip(opts, base_lrs):
+        for group in opt.param_groups:
+            group["lr"] = lr_for(step, cfg, base_lr)
+
+
+def compression_regularizer(model: nn.Module) -> Tensor:
+    reg = torch.zeros((), device=next(model.parameters()).device)
+    for name, p in model.named_parameters():
+        if p.ndim == 2 and "tok_emb" not in name:
+            reg = reg + p.abs().mean()
+    return reg
+
+
+def relevant_env_for_command(cfg: H) -> dict[str, Any]:
+    keys = [
+        "RUN_ID",
+        "RUN_MODE",
+        "ABLATION",
+        "WRITE_SUBMISSION_PACKAGE",
+        "SUBMISSION_TRACK",
+        "ARTIFACT_BUDGET_BYTES",
+        "PROMOTION_BASELINE_SUMMARY_PATH",
+        "DATA_PATH",
+        "TOKENIZER_PATH",
+        "VOCAB_SIZE",
+        "NUM_LAYERS",
+        "MODEL_DIM",
+        "NUM_HEADS",
+        "NUM_KV_HEADS",
+        "UNIQUE_BLOCKS",
+        "REPEAT_FACTOR",
+        "MLP_MULT",
+        "ITERATIONS",
+        "TRAIN_BATCH_TOKENS",
+        "TRAIN_SEQ_LEN",
+        "VAL_BATCH_SIZE",
+        "VAL_LOSS_EVERY",
+        "MAX_WALLCLOCK_SECONDS",
+        "CACHE_WINDOW",
+        "CACHE_THETA",
+        "CACHE_LAMBDA",
+        "QAT_START_FRAC",
+        "SPARSITY_LAMBDA",
+        "INT4_KEEP_FP16_MAX_NUMEL",
+        "INT4_CLIP_PERCENTILE",
+    ]
+    out: dict[str, Any] = {}
+    for key in keys:
+        if key in os.environ:
+            out[key] = os.environ[key]
+    if "RUN_MODE" not in out:
+        out["RUN_MODE"] = cfg.run_mode
+    if "ABLATION" not in out:
+        out["ABLATION"] = cfg.ablation
+    return out
+
+
+def build_repro_command(cfg: H, nproc_per_node: int) -> str:
+    env_map = relevant_env_for_command(cfg)
+    ordered = [f"{key}={env_map[key]}" for key in sorted(env_map)]
+    return " \\\n".join(ordered + [f"torchrun --standalone --nproc_per_node={nproc_per_node} train_gpt.py"])
+
+
+def maybe_load_baseline_bpb(summary_path: str) -> float | None:
+    if not summary_path:
+        return None
+    path = Path(summary_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"PROMOTION_BASELINE_SUMMARY_PATH does not exist: {summary_path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("final_val_bpb", "val_bpb", "roundtrip_val_bpb"):
+        if key in data:
+            return float(data[key])
+    raise ValueError(f"Could not find a baseline bpb metric in {summary_path}")
+
+
+def build_submission_blurb(summary: dict[str, Any], cfg: H) -> str:
+    if cfg.submission_blurb:
+        return cfg.submission_blurb
+    arch = summary["architecture"]
+    return (
+        f"{summary['ablation']} run using the adaptive recurrent int4 trainer; "
+        f"arch={arch} artifact={summary['artifact_kind']} cache_eval={int(cfg.enable_cache_eval)} "
+        f"score is the final roundtrip metric under the {cfg.artifact_budget_bytes:,}-byte cap."
+    )
+
+
+def generate_submission_readme(summary: dict[str, Any], cfg: H) -> str:
+    date_str = dt.datetime.utcnow().strftime("%Y-%m-%d")
+    track_note = "non-record" if cfg.submission_track == "non_record_16mb" else "record"
+    config_lines = [
+        f"- Layout: `VOCAB_SIZE={cfg.vocab_size} MODEL_DIM={cfg.model_dim} NUM_HEADS={cfg.num_heads} NUM_KV_HEADS={cfg.num_kv_heads}`",
+        f"- Depth: `ARCH={summary['architecture']} NUM_LAYERS={cfg.num_layers} UNIQUE_BLOCKS={cfg.unique_blocks} REPEAT_FACTOR={cfg.repeat_factor}`",
+        f"- Tied output/input embeddings: `TIE_EMBEDDINGS={int(cfg.tie_embeddings)}`",
+        f"- Batching: `TRAIN_BATCH_TOKENS={cfg.train_batch_tokens} TRAIN_SEQ_LEN={cfg.train_seq_len}`",
+        f"- Export: `EXPORT_MODE={cfg.export_mode} ENABLE_QAT={int(cfg.enable_qat)}`",
+        f"- Eval cache: `ENABLE_CACHE_EVAL={int(cfg.enable_cache_eval)} CACHE_WINDOW={cfg.cache_window} CACHE_THETA={cfg.cache_theta} CACHE_LAMBDA={cfg.cache_lambda}`",
+    ]
+    metrics_lines = [
+        f"- Pre-export eval: `val_loss:{summary['pre_export_val_loss']:.4f}`, `val_bpb:{summary['pre_export_val_bpb']:.4f}`",
+        f"- Post-export roundtrip eval: `val_loss:{summary['final_val_loss']:.4f}`, `val_bpb:{summary['final_val_bpb']:.4f}`",
+        f"- Exact printed metric: `final_{summary['artifact_kind']}_roundtrip_exact val_bpb:{summary['final_val_bpb']:.8f}`",
+        f"- Train time: `{int(summary['training_time_ms'])}ms`",
+        f"- Serialized model artifact: `{summary['bytes_model']} bytes`",
+        f"- Code size: `{summary['bytes_code']} bytes`",
+        f"- Total submission size: `{summary['bytes_total']} bytes`",
+    ]
+    if summary["peak_memory_allocated_mib"] is not None:
+        metrics_lines.append(
+            f"- Peak memory: `{summary['peak_memory_allocated_mib']} MiB allocated`, "
+            f"`{summary['peak_memory_reserved_mib']} MiB reserved`"
         )
-        self.final_norm = RMSNorm()
-        self.lm_head = None if tie_embeddings else CastedLinear(model_dim, vocab_size, bias=False)
-        if self.lm_head is not None:
-            self.lm_head._zero_init = True
-        self._init_weights()
+    command_block = build_repro_command(cfg, summary["world_size"])
+    return "\n".join(
+        [
+            f"This {track_note} run captures `{summary['name']}`.",
+            "",
+            "Trainer changes in this snapshot:",
+            "- current repository `train_gpt.py` snapshot copied into the record folder",
+            "- adaptive recurrent decoder / ablation harness controlled through env vars",
+            "- submission packaging gated by artifact budget and recurrent-baseline comparison",
+            f"- generated on `{date_str}`",
+            "",
+            "Configuration:",
+            *config_lines,
+            "",
+            "Command (track-relevant params):",
+            "```bash",
+            command_block,
+            "```",
+            "",
+            "Key metrics (from `train.log`):",
+            *metrics_lines,
+            "",
+            "Included files:",
+            "- `train_gpt.py` (code snapshot used for the run)",
+            "- `train.log` (exact training log from this run)",
+            "- `submission.json` (leaderboard metadata)",
+            "- `README.md` (run summary and reproduction command)",
+        ]
+    )
 
-    def _init_weights(self) -> None:
-        if self.tie_embeddings:
-            nn.init.normal_(self.tok_emb.weight, mean=0.0, std=self.tied_embed_init_std)
-        for module in self.modules():
-            if isinstance(module, nn.Linear) and getattr(module, "_zero_init", False):
-                nn.init.zeros_(module.weight)
 
-    def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
-        x = self.tok_emb(input_ids)
-        x = F.rms_norm(x, (x.size(-1),))
-        x0 = x
-        skips: list[Tensor] = []
+def write_submission_package(
+    repo_root: Path,
+    cfg: H,
+    summary: dict[str, Any],
+    log_path: Path,
+) -> Path:
+    track_folder = SUBMISSION_TRACKS[cfg.submission_track]
+    root = repo_root / "records" / track_folder
+    run_name = cfg.submission_name or summary["name"]
+    folder_name = f"{dt.datetime.utcnow().strftime('%Y-%m-%d')}_{slugify(run_name)}"
+    package_dir = root / folder_name
+    suffix = 1
+    while package_dir.exists():
+        package_dir = root / f"{folder_name}_{suffix}"
+        suffix += 1
+    package_dir.mkdir(parents=True, exist_ok=False)
 
-        # First half stores skips; second half reuses them in reverse order.
-        for i in range(self.num_encoder_layers):
-            x = self.blocks[i](x, x0)
-            skips.append(x)
-        for i in range(self.num_decoder_layers):
-            if skips:
-                x = x + self.skip_weights[i].to(dtype=x.dtype)[None, None, :] * skips.pop()
-            x = self.blocks[self.num_encoder_layers + i](x, x0)
+    snapshot_path = package_dir / "train_gpt.py"
+    shutil.copy2(repo_root / "train_gpt.py", snapshot_path)
+    shutil.copy2(log_path, package_dir / "train.log")
 
-        x = self.final_norm(x).reshape(-1, x.size(-1))
-        targets = target_ids.reshape(-1)
-        if self.tie_embeddings:
-            logits_proj = F.linear(x, self.tok_emb.weight)
+    readme = generate_submission_readme(summary, cfg)
+    (package_dir / "README.md").write_text(readme + "\n", encoding="utf-8")
+
+    payload = {
+        "author": cfg.author,
+        "github_id": cfg.github_id,
+        "name": summary["name"],
+        "blurb": build_submission_blurb(summary, cfg),
+        "date": dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+        "val_loss": summary["final_val_loss"],
+        "val_bpb": summary["final_val_bpb"],
+        "bytes_total": summary["bytes_total"],
+        "bytes_code": summary["bytes_code"],
+    }
+    (package_dir / "submission.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return package_dir
+
+
+def parameter_groups(model: nn.Module) -> tuple[list[Tensor], list[Tensor], list[Tensor]]:
+    embed_params: list[Tensor] = []
+    matrix_params: list[Tensor] = []
+    scalar_params: list[Tensor] = []
+    for name, p in model.named_parameters():
+        if "tok_emb" in name:
+            embed_params.append(p)
+        elif p.ndim == 2:
+            matrix_params.append(p)
         else:
-            if self.lm_head is None:
-                raise RuntimeError("lm_head is required when tie_embeddings=False")
-            logits_proj = self.lm_head(x)
-        logits = self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
-        return F.cross_entropy(logits.float(), targets, reduction="mean")
+            scalar_params.append(p)
+    return embed_params, matrix_params, scalar_params
 
-
-# -----------------------------
-# TRAINING
-# -----------------------------
 
 def main() -> None:
-    global zeropower_via_newtonschulz5
-
-    code = Path(__file__).read_text(encoding="utf-8")
-    args = Hyperparameters()
-    zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5)
-
-    # -----------------------------
-    # DISTRIBUTED + CUDA SETUP
-    # -----------------------------
-
+    cfg = H()
+    repo_root = Path(__file__).resolve().parent
     distributed = "RANK" in os.environ and "WORLD_SIZE" in os.environ
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    if world_size <= 0:
-        raise ValueError(f"WORLD_SIZE must be positive, got {world_size}")
-    if 8 % world_size != 0:
-        raise ValueError(f"WORLD_SIZE={world_size} must divide 8 so grad_accum_steps stays integral")
-    grad_accum_steps = 8 // world_size
-    grad_scale = 1.0 / grad_accum_steps
+    grad_accum_steps = max(1, 8 // world_size)
+
+    validate_cfg(cfg, world_size, grad_accum_steps)
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is required")
+        raise RuntimeError("CUDA is required for this trainer")
     device = torch.device("cuda", local_rank)
     torch.cuda.set_device(device)
     if distributed:
         dist.init_process_group(backend="nccl", device_id=device)
         dist.barrier()
-    master_process = rank == 0
+    master = rank == 0
 
-    # Fast math knobs
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     from torch.backends.cuda import enable_cudnn_sdp, enable_flash_sdp, enable_math_sdp, enable_mem_efficient_sdp
 
-    enable_cudnn_sdp(False)
     enable_flash_sdp(True)
-    enable_mem_efficient_sdp(False)
     enable_math_sdp(False)
+    enable_mem_efficient_sdp(False)
+    enable_cudnn_sdp(False)
 
-    logfile = None
-    if master_process:
-        os.makedirs("logs", exist_ok=True)
-        logfile = f"logs/{args.run_id}.txt"
-        print(logfile)
+    set_seed(cfg.seed + rank)
+    logs_dir = repo_root / "logs"
+    if master:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = logs_dir / f"{slugify(cfg.run_id, 'run')}.train.log"
+    else:
+        log_path = None
 
-    def log0(msg: str, console: bool = True) -> None:
-        if not master_process:
+    def log0(msg: str) -> None:
+        if not master:
             return
-        if console:
-            print(msg)
-        if logfile is not None:
-            with open(logfile, "a", encoding="utf-8") as f:
-                print(msg, file=f)
+        print(msg, flush=True)
+        assert log_path is not None
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(msg + "\n")
 
-    log0(code, console=False)
-    log0("=" * 100, console=False)
-    log0(f"Running Python {sys.version}", console=False)
-    log0(f"Running PyTorch {torch.__version__}", console=False)
-    log0(
-        subprocess.run(["nvidia-smi"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False).stdout,
-        console=False,
-    )
-    log0("=" * 100, console=False)
+    git_sha = git_output(["rev-parse", "HEAD"], repo_root)
+    author = cfg.author or git_output(["config", "user.name"], repo_root) or "Unknown"
+    github_id = cfg.github_id or git_output(["config", "github.user"], repo_root)
+    if not github_id:
+        remote_url = git_output(["remote", "get-url", "origin"], repo_root)
+        match = re.search(r"[:/]([^/]+)/parameter-golf(?:\.git)?$", remote_url)
+        github_id = match.group(1) if match else "unknown"
+    cfg.author = author
+    cfg.github_id = github_id
 
-    # -----------------------------
-    # TOKENIZER + VALIDATION METRIC SETUP
-    # -----------------------------
+    loader = DistributedTokenLoader(cfg.train_files, rank, world_size, device)
+    val_tokens = load_validation_tokens(cfg.val_files, cfg.train_seq_len)
+    sp = spm.SentencePieceProcessor(model_file=cfg.tokenizer_path)
+    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(sp, cfg.vocab_size, device)
 
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    torch.cuda.manual_seed_all(args.seed)
+    base_model = build_model(cfg).to(device).bfloat16()
+    cast_model_parameters(base_model)
 
-    if not args.tokenizer_path.endswith(".model"):
-        raise ValueError(f"Script only setup for SentencePiece .model file: {args.tokenizer_path}")
-    sp = spm.SentencePieceProcessor(model_file=args.tokenizer_path)
-    if int(sp.vocab_size()) != args.vocab_size:
-        raise ValueError(
-            f"VOCAB_SIZE={args.vocab_size} does not match tokenizer vocab_size={int(sp.vocab_size())}"
-        )
-    dataset_dir = Path(args.data_path).resolve()
-    actual_train_files = len(list(dataset_dir.glob("fineweb_train_*.bin")))
-    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len)
-    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(
-        sp, args.vocab_size, device
-    )
-    log0(f"val_bpb:enabled tokenizer_kind=sentencepiece tokenizer_path={args.tokenizer_path}")
-    log0(f"train_loader:dataset:{dataset_dir.name} train_shards:{actual_train_files}")
-    log0(f"val_loader:shards pattern={args.val_files} tokens:{val_tokens.numel() - 1}")
-
-    # -----------------------------
-    # MODEL + OPTIMIZER SETUP
-    # -----------------------------
-
-    base_model = GPT(
-        vocab_size=args.vocab_size,
-        num_layers=args.num_layers,
-        model_dim=args.model_dim,
-        num_heads=args.num_heads,
-        num_kv_heads=args.num_kv_heads,
-        mlp_mult=args.mlp_mult,
-        tie_embeddings=args.tie_embeddings,
-        tied_embed_init_std=args.tied_embed_init_std,
-        logit_softcap=args.logit_softcap,
-        rope_base=args.rope_base,
-        qk_gain_init=args.qk_gain_init,
-    ).to(device).bfloat16()
-    for module in base_model.modules():
-        if isinstance(module, CastedLinear):
-            module.float()
-    restore_low_dim_params_to_fp32(base_model)
-    compiled_model = torch.compile(base_model, dynamic=False, fullgraph=True)
-    model: nn.Module = DDP(compiled_model, device_ids=[local_rank], broadcast_buffers=False) if distributed else compiled_model
-
-    # Optimizer split:
-    # - token embedding (Adam) uses EMBED_LR
-    # - untied lm_head (Adam) uses HEAD_LR
-    # - matrix params in transformer blocks use MATRIX_LR via Muon
-    # - vectors/scalars use SCALAR_LR via Adam
-    block_named_params = list(base_model.blocks.named_parameters())
-    matrix_params = [
-        p
-        for name, p in block_named_params
-        if p.ndim == 2 and not any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
-    ]
-    scalar_params = [
-        p
-        for name, p in block_named_params
-        if p.ndim < 2 or any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
-    ]
-    if base_model.skip_weights.numel() > 0:
-        scalar_params.append(base_model.skip_weights)
-    token_lr = args.tied_embed_lr if args.tie_embeddings else args.embed_lr
-    optimizer_tok = torch.optim.Adam(
-        [{"params": [base_model.tok_emb.weight], "lr": token_lr, "base_lr": token_lr}],
-        betas=(args.beta1, args.beta2),
-        eps=args.adam_eps,
+    embed_params, matrix_params, scalar_params = parameter_groups(base_model)
+    opt_embed = torch.optim.Adam(
+        [{"params": embed_params}],
+        lr=cfg.embed_lr,
+        betas=(cfg.beta1, cfg.beta2),
+        eps=cfg.adam_eps,
         fused=True,
     )
-    optimizer_muon = Muon(
-        matrix_params,
-        lr=args.matrix_lr,
-        momentum=args.muon_momentum,
-        backend_steps=args.muon_backend_steps,
-    )
-    for group in optimizer_muon.param_groups:
-        group["base_lr"] = args.matrix_lr
-    optimizer_scalar = torch.optim.Adam(
-        [{"params": scalar_params, "lr": args.scalar_lr, "base_lr": args.scalar_lr}],
-        betas=(args.beta1, args.beta2),
-        eps=args.adam_eps,
+    opt_matrix = Muon(matrix_params, lr=cfg.matrix_lr, momentum=cfg.muon_momentum, backend_steps=cfg.muon_backend_steps)
+    opt_scalar = torch.optim.Adam(
+        scalar_params,
+        lr=cfg.scalar_lr,
+        betas=(cfg.beta1, cfg.beta2),
+        eps=cfg.adam_eps,
         fused=True,
     )
-    optimizers: list[torch.optim.Optimizer] = [optimizer_tok, optimizer_muon, optimizer_scalar]
-    if base_model.lm_head is not None:
-        optimizer_head = torch.optim.Adam(
-            [{"params": [base_model.lm_head.weight], "lr": args.head_lr, "base_lr": args.head_lr}],
-            betas=(args.beta1, args.beta2),
-            eps=args.adam_eps,
-            fused=True,
+    optimizers = [opt_embed, opt_matrix, opt_scalar]
+
+    model = DDP(base_model, device_ids=[local_rank], broadcast_buffers=False) if distributed else base_model
+    n_params = sum(int(p.numel()) for p in base_model.parameters())
+
+    if master:
+        log0(f"run_id:{cfg.run_id}")
+        log0(f"git_sha:{git_sha}")
+        log0(f"run_mode:{cfg.run_mode} ablation:{cfg.ablation}")
+        log0(f"structured_config_json:{json.dumps(cfg.to_public_dict(), sort_keys=True)}")
+        log0(f"repro_command_json:{json.dumps({'command': build_repro_command(cfg, world_size)})}")
+        log0(f"model_params:{n_params}")
+        log0(
+            f"architecture:{'recurrent' if cfg.use_recurrent_arch else 'baseline'} "
+            f"effective_layers:{cfg.effective_layers} unique_blocks:{cfg.unique_blocks} repeat_factor:{cfg.repeat_factor}"
         )
-        optimizers.insert(1, optimizer_head)
-
-    n_params = sum(p.numel() for p in base_model.parameters())
-    log0(f"model_params:{n_params}")
-    log0(f"world_size:{world_size} grad_accum_steps:{grad_accum_steps}")
-    log0("sdp_backends:cudnn=False flash=True mem_efficient=False math=False")
-    log0(f"attention_mode:gqa num_heads:{args.num_heads} num_kv_heads:{args.num_kv_heads}")
-    log0(
-        f"tie_embeddings:{args.tie_embeddings} embed_lr:{token_lr} "
-        f"head_lr:{args.head_lr if base_model.lm_head is not None else 0.0} "
-        f"matrix_lr:{args.matrix_lr} scalar_lr:{args.scalar_lr}"
-    )
-    log0(
-        f"train_batch_tokens:{args.train_batch_tokens} train_seq_len:{args.train_seq_len} "
-        f"iterations:{args.iterations} warmup_steps:{args.warmup_steps} "
-        f"max_wallclock_seconds:{args.max_wallclock_seconds:.3f}"
-    )
-    log0(f"seed:{args.seed}")
-
-    # -----------------------------
-    # DATA LOADER & MODEL WARMUP
-    # -----------------------------
-
-    train_loader = DistributedTokenLoader(args.train_files, rank, world_size, device)
-
-    def zero_grad_all() -> None:
-        for opt in optimizers:
-            opt.zero_grad(set_to_none=True)
-
-    max_wallclock_ms = 1000.0 * args.max_wallclock_seconds if args.max_wallclock_seconds > 0 else None
-
-    def lr_mul(step: int, elapsed_ms: float) -> float:
-        if args.warmdown_iters <= 0:
-            return 1.0
-        if max_wallclock_ms is None:
-            warmdown_start = max(args.iterations - args.warmdown_iters, 0)
-            return max((args.iterations - step) / max(args.warmdown_iters, 1), 0.0) if warmdown_start <= step < args.iterations else 1.0
-        step_ms = elapsed_ms / max(step, 1)
-        warmdown_ms = args.warmdown_iters * step_ms
-        remaining_ms = max(max_wallclock_ms - elapsed_ms, 0.0)
-        return remaining_ms / max(warmdown_ms, 1e-9) if remaining_ms <= warmdown_ms else 1.0
-
-    # Warmup primes the compiled forward/backward/optimizer paths, then we restore the
-    # initial weights/optimizer state so measured training starts from the true init.
-    if args.warmup_steps > 0:
-        initial_model_state = {name: tensor.detach().cpu().clone() for name, tensor in base_model.state_dict().items()}
-        initial_optimizer_states = [copy.deepcopy(opt.state_dict()) for opt in optimizers]
-        model.train()
-        for warmup_step in range(args.warmup_steps):
-            zero_grad_all()
-            for micro_step in range(grad_accum_steps):
-                if distributed:
-                    model.require_backward_grad_sync = micro_step == grad_accum_steps - 1
-                x, y = train_loader.next_batch(args.train_batch_tokens, args.train_seq_len, grad_accum_steps)
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-                    warmup_loss = model(x, y)
-                (warmup_loss * grad_scale).backward()
-            for opt in optimizers:
-                opt.step()
-            zero_grad_all()
-            if args.warmup_steps <= 20 or (warmup_step + 1) % 10 == 0 or warmup_step + 1 == args.warmup_steps:
-                log0(f"warmup_step:{warmup_step + 1}/{args.warmup_steps}")
-        base_model.load_state_dict(initial_model_state, strict=True)
-        for opt, state in zip(optimizers, initial_optimizer_states, strict=True):
-            opt.load_state_dict(state)
-        zero_grad_all()
-        if distributed:
-            model.require_backward_grad_sync = True
-        train_loader = DistributedTokenLoader(args.train_files, rank, world_size, device)
-
-    # -----------------------------
-    # MAIN TRAINING LOOP
-    # -----------------------------
+        log0(
+            f"cache_eval:{int(cfg.enable_cache_eval)} cache_window:{cfg.cache_window} "
+            f"cache_theta:{cfg.cache_theta} cache_lambda:{cfg.cache_lambda}"
+        )
+        log0(
+            f"shape:vocab={cfg.vocab_size} dim={cfg.model_dim} heads={cfg.num_heads} "
+            f"kv_heads={cfg.num_kv_heads} mlp_mult={cfg.mlp_mult}"
+        )
 
     training_time_ms = 0.0
-    stop_after_step: int | None = None
     torch.cuda.synchronize()
     t0 = time.perf_counter()
+    stop_after_step: int | None = None
+    pre_export_val_loss = math.nan
+    pre_export_val_bpb = math.nan
 
-    step = 0
-    while True:
-        last_step = step == args.iterations or (stop_after_step is not None and step >= stop_after_step)
-
-        should_validate = last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0)
+    for step in range(cfg.iterations + 1):
+        last_step = step == cfg.iterations or (stop_after_step is not None and step >= stop_after_step)
+        should_validate = last_step or (cfg.val_loss_every > 0 and step % cfg.val_loss_every == 0)
         if should_validate:
             torch.cuda.synchronize()
             training_time_ms += 1000.0 * (time.perf_counter() - t0)
             val_loss, val_bpb = eval_val(
-                args,
-                model,
+                cfg,
+                base_model,
                 rank,
                 world_size,
                 device,
@@ -989,119 +1349,61 @@ def main() -> None:
                 has_leading_space_lut,
                 is_boundary_token_lut,
             )
+            pre_export_val_loss, pre_export_val_bpb = val_loss, val_bpb
             log0(
-                f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
-                f"train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms / max(step, 1):.2f}ms"
+                f"step:{step}/{cfg.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
+                f"train_time:{training_time_ms:.0f}ms"
             )
             torch.cuda.synchronize()
             t0 = time.perf_counter()
+            if last_step:
+                break
 
-        if last_step:
-            if stop_after_step is not None and step < args.iterations:
-                log0(
-                    f"stopping_early: wallclock_cap train_time:{training_time_ms:.0f}ms "
-                    f"step:{step}/{args.iterations}"
-                )
-            break
-
-        elapsed_ms = training_time_ms + 1000.0 * (time.perf_counter() - t0)
-        scale = lr_mul(step, elapsed_ms)
-        zero_grad_all()
-        train_loss = torch.zeros((), device=device)
-        for micro_step in range(grad_accum_steps):
-            if distributed:
-                model.require_backward_grad_sync = micro_step == grad_accum_steps - 1
-            x, y = train_loader.next_batch(args.train_batch_tokens, args.train_seq_len, grad_accum_steps)
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-                loss = model(x, y)
-            train_loss += loss.detach()
-            (loss * grad_scale).backward()
-        train_loss /= grad_accum_steps
-
-        frac = min(step / args.muon_momentum_warmup_steps, 1.0) if args.muon_momentum_warmup_steps > 0 else 1.0
-        muon_momentum = (1 - frac) * args.muon_momentum_warmup_start + frac * args.muon_momentum
-        for group in optimizer_muon.param_groups:
-            group["momentum"] = muon_momentum
-
+        apply_lrs(optimizers, cfg, step)
+        qat_on = cfg.enable_qat and (step / max(1, cfg.iterations)) >= cfg.qat_start_frac
         for opt in optimizers:
-            for group in opt.param_groups:
-                group["lr"] = group["base_lr"] * scale
-
-        if args.grad_clip_norm > 0:
-            torch.nn.utils.clip_grad_norm_(base_model.parameters(), args.grad_clip_norm)
+            opt.zero_grad(set_to_none=True)
+        train_loss_acc = 0.0
+        for micro in range(grad_accum_steps):
+            x, y = loader.next_batch(cfg.train_batch_tokens, cfg.train_seq_len, grad_accum_steps)
+            ctx = model.no_sync() if distributed and micro < grad_accum_steps - 1 else contextlib.nullcontext()
+            with ctx:
+                loss, _hidden = model(x, y, use_fake_quant=qat_on)
+                loss = loss / grad_accum_steps
+                if cfg.sparsity_lambda > 0 and cfg.export_mode == "int4":
+                    loss = loss + cfg.sparsity_lambda * compression_regularizer(base_model)
+                loss.backward()
+                train_loss_acc += float(loss.detach().item())
+        if cfg.grad_clip_norm > 0:
+            torch.nn.utils.clip_grad_norm_(base_model.parameters(), cfg.grad_clip_norm)
         for opt in optimizers:
             opt.step()
-        zero_grad_all()
+        if master and step % cfg.train_log_every == 0:
+            log0(f"step:{step}/{cfg.iterations} train_loss:{train_loss_acc:.5f} qat:{int(qat_on)}")
+        if stop_after_step is None and cfg.max_wallclock_seconds > 0:
+            elapsed = training_time_ms / 1000.0 + (time.perf_counter() - t0)
+            est_next = elapsed + max(0.0, elapsed / max(1, step + 1))
+            if est_next >= cfg.max_wallclock_seconds:
+                stop_after_step = step + 1
 
-        step += 1
-        approx_training_time_ms = training_time_ms + 1000.0 * (time.perf_counter() - t0)
-        should_log_train = (
-            args.train_log_every > 0
-            and (step <= 10 or step % args.train_log_every == 0 or stop_after_step is not None)
-        )
-        if should_log_train:
-            log0(
-                f"step:{step}/{args.iterations} train_loss:{train_loss.item():.4f} "
-                f"train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms / step:.2f}ms"
-            )
-
-        # Needed to sync whether we've reached the wallclock cap.
-        reached_cap = max_wallclock_ms is not None and approx_training_time_ms >= max_wallclock_ms
-        if distributed and max_wallclock_ms is not None:
-            reached_cap_tensor = torch.tensor(int(reached_cap), device=device)
-            dist.all_reduce(reached_cap_tensor, op=dist.ReduceOp.MAX)
-            reached_cap = bool(reached_cap_tensor.item())
-        if stop_after_step is None and reached_cap:
-            stop_after_step = step
-
+    state = {k: v.detach().cpu() for k, v in base_model.state_dict().items()}
+    blob, restored, artifact_kind = export_state_dict(state, cfg)
+    code_bytes = (repo_root / "train_gpt.py").read_bytes()
+    bytes_model = len(blob)
+    bytes_code = len(code_bytes)
+    bytes_total = bytes_model + bytes_code
     log0(
-        f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
-        f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB"
+        f"export_{artifact_kind}:model_bytes:{bytes_model} code_bytes:{bytes_code} "
+        f"total_bytes:{bytes_total} budget_bytes:{cfg.artifact_budget_bytes}"
     )
 
-    # -----------------------------
-    # SERIALIZATION + ROUNDTRIP VALIDATION
-    # -----------------------------
-    # Save the raw state (useful for debugging/loading in PyTorch directly), then always produce
-    # the compressed int8+zlib artifact and validate the round-tripped weights.
-
-    if master_process:
-        torch.save(base_model.state_dict(), "final_model.pt")
-        model_bytes = os.path.getsize("final_model.pt")
-        code_bytes = len(code.encode("utf-8"))
-        log0(f"Serialized model: {model_bytes} bytes")
-        log0(f"Code size: {code_bytes} bytes")
-        log0(f"Total submission size: {model_bytes + code_bytes} bytes")
-
-    quant_obj, quant_stats = quantize_state_dict_int8(base_model.state_dict())
-    quant_buf = io.BytesIO()
-    torch.save(quant_obj, quant_buf)
-    quant_raw = quant_buf.getvalue()
-    quant_blob = zlib.compress(quant_raw, level=9)
-    quant_raw_bytes = len(quant_raw)
-    if master_process:
-        with open("final_model.int8.ptz", "wb") as f:
-            f.write(quant_blob)
-        quant_file_bytes = os.path.getsize("final_model.int8.ptz")
-        code_bytes = len(code.encode("utf-8"))
-        ratio = quant_stats["baseline_tensor_bytes"] / max(quant_stats["int8_payload_bytes"], 1)
-        log0(
-            f"Serialized model int8+zlib: {quant_file_bytes} bytes "
-            f"(payload:{quant_stats['int8_payload_bytes']} raw_torch:{quant_raw_bytes} payload_ratio:{ratio:.2f}x)"
-        )
-        log0(f"Total submission size int8+zlib: {quant_file_bytes + code_bytes} bytes")
-
-    if distributed:
-        dist.barrier()
-    with open("final_model.int8.ptz", "rb") as f:
-        quant_blob_disk = f.read()
-    quant_state = torch.load(io.BytesIO(zlib.decompress(quant_blob_disk)), map_location="cpu")
-    base_model.load_state_dict(dequantize_state_dict_int8(quant_state), strict=True)
-    torch.cuda.synchronize()
-    t_qeval = time.perf_counter()
-    q_val_loss, q_val_bpb = eval_val(
-        args,
-        model,
+    rt_model = build_model(cfg).to(device)
+    rt_model.load_state_dict(restored, strict=True)
+    rt_model = rt_model.to(device).bfloat16()
+    cast_model_parameters(rt_model)
+    rt_loss, rt_bpb = eval_val(
+        cfg,
+        rt_model,
         rank,
         world_size,
         device,
@@ -1111,15 +1413,86 @@ def main() -> None:
         has_leading_space_lut,
         is_boundary_token_lut,
     )
-    torch.cuda.synchronize()
-    log0(
-        f"final_int8_zlib_roundtrip val_loss:{q_val_loss:.4f} val_bpb:{q_val_bpb:.4f} "
-        f"eval_time:{1000.0 * (time.perf_counter() - t_qeval):.0f}ms"
-    )
-    log0(f"final_int8_zlib_roundtrip_exact val_loss:{q_val_loss:.8f} val_bpb:{q_val_bpb:.8f}")
+    log0(f"final_{artifact_kind}_roundtrip_exact val_loss:{rt_loss:.8f} val_bpb:{rt_bpb:.8f}")
+
+    peak_alloc = None
+    peak_reserved = None
+    if torch.cuda.is_available():
+        peak_alloc = torch.cuda.max_memory_allocated() // 1024 // 1024
+        peak_reserved = torch.cuda.max_memory_reserved() // 1024 // 1024
+        log0(f"peak memory allocated:{peak_alloc}MiB reserved:{peak_reserved}MiB")
+
+    within_budget = bytes_total <= cfg.artifact_budget_bytes
+    within_wallclock = cfg.max_wallclock_seconds <= 0 or training_time_ms <= 1000.0 * cfg.max_wallclock_seconds
+    baseline_bpb = maybe_load_baseline_bpb(cfg.promotion_baseline_summary_path) if master else None
+    beats_baseline = baseline_bpb is None or rt_bpb < baseline_bpb
+
+    name = cfg.submission_name or f"{cfg.ablation}_{cfg.run_id}"
+    summary = {
+        "name": name,
+        "run_id": cfg.run_id,
+        "run_mode": cfg.run_mode,
+        "ablation": cfg.ablation,
+        "git_sha": git_sha,
+        "author": cfg.author,
+        "github_id": cfg.github_id,
+        "architecture": "recurrent" if cfg.use_recurrent_arch else "baseline",
+        "world_size": world_size,
+        "model_params": n_params,
+        "effective_layers": cfg.effective_layers,
+        "artifact_kind": artifact_kind,
+        "bytes_model": bytes_model,
+        "bytes_code": bytes_code,
+        "bytes_total": bytes_total,
+        "artifact_budget_bytes": cfg.artifact_budget_bytes,
+        "within_budget": within_budget,
+        "training_time_ms": training_time_ms,
+        "completed_within_cap": within_wallclock,
+        "pre_export_val_loss": pre_export_val_loss,
+        "pre_export_val_bpb": pre_export_val_bpb,
+        "final_val_loss": rt_loss,
+        "final_val_bpb": rt_bpb,
+        "roundtrip_val_bpb": rt_bpb,
+        "peak_memory_allocated_mib": peak_alloc,
+        "peak_memory_reserved_mib": peak_reserved,
+        "command": build_repro_command(cfg, world_size),
+        "baseline_reference_bpb": baseline_bpb,
+        "beats_recurrent_baseline": beats_baseline,
+    }
+    if master:
+        summary_path = logs_dir / f"{slugify(cfg.run_id, 'run')}.summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        log0(f"summary_json:{summary_path}")
+
+        package_reason = ""
+        can_package = within_budget and within_wallclock and beats_baseline
+        if not within_budget:
+            package_reason = "artifact budget exceeded"
+        elif not within_wallclock:
+            package_reason = "wallclock cap exceeded"
+        elif not beats_baseline:
+            package_reason = "did not beat recurrent baseline reference"
+        if cfg.write_submission_package and can_package:
+            assert log_path is not None
+            package_dir = write_submission_package(repo_root, cfg, summary, log_path)
+            log0(f"submission_package:{package_dir}")
+        elif cfg.write_submission_package:
+            log0(f"submission_package_skipped:{package_reason}")
+
+        log0(f"candidate_gate:within_budget={int(within_budget)} within_wallclock={int(within_wallclock)} beats_baseline={int(beats_baseline)}")
+
+    artifact_error: Exception | None = None
+    if not within_budget:
+        artifact_error = RuntimeError(
+            f"Artifact total {bytes_total} exceeds budget {cfg.artifact_budget_bytes}"
+        )
 
     if distributed:
+        dist.barrier()
         dist.destroy_process_group()
+
+    if artifact_error is not None:
+        raise artifact_error
 
 
 if __name__ == "__main__":

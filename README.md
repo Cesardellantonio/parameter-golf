@@ -121,7 +121,42 @@ torchrun --standalone --nproc_per_node=1 train_gpt.py
 
 By default, `train_gpt.py` keeps its ~10 minute wallclock cap. If you want a longer run, override it explicitly, for example `MAX_WALLCLOCK_SECONDS=0`.
 
-By default, this command prints `train_loss` step logs during training and prints `val_loss`, `val_bpb`, and compressed model size in the final `final_int8_zlib_roundtrip` lines at the end. If you want periodic validation logs during the run, set `VAL_LOSS_EVERY`, for example `VAL_LOSS_EVERY=200`. For the baseline config, the final `val_bpb` should land around ~1.2 with a compressed model size under 16MB.
+By default, this command prints `train_loss` step logs during training and prints `val_loss`, `val_bpb`, and compressed model size in the final `final_<artifact_kind>_roundtrip` line at the end. If you want periodic validation logs during the run, set `VAL_LOSS_EVERY`, for example `VAL_LOSS_EVERY=200`. For the baseline-style config, the final `val_bpb` should still land around ~1.2 with a compressed model size under 16MB.
+
+### Adaptive Experiment Harness
+
+The CUDA `train_gpt.py` in this repo can also be used as a disciplined experiment harness for recurrent/int4 ideas.
+
+The main control env vars are:
+
+- `RUN_MODE=smoke|ablation|full`
+- `ABLATION=baseline_cache|recurrent|recurrent_cache|recurrent_int4_ptq|recurrent_int4_qat|recurrent_int4_qat_cache|recurrent_kv2_fallback`
+- `WRITE_SUBMISSION_PACKAGE=0|1`
+- `SUBMISSION_TRACK=non_record_16mb|track_10min_16mb`
+- `ARTIFACT_BUDGET_BYTES=16000000`
+- `PROMOTION_BASELINE_SUMMARY_PATH=/abs/path/to/recurrent_baseline.summary.json`
+
+Example smoke run:
+
+```bash
+RUN_ID=recurrent_smoke \
+RUN_MODE=smoke \
+ABLATION=recurrent_int4_qat_cache \
+DATA_PATH=./data/datasets/fineweb10B_sp1024 \
+TOKENIZER_PATH=./data/tokenizers/fineweb_1024_bpe.model \
+torchrun --standalone --nproc_per_node=1 train_gpt.py
+```
+
+Example experiment-ready non-record packaging flow:
+
+1. Run the cache-disabled recurrent baseline and keep the generated `logs/<run_id>.summary.json`.
+2. Run the candidate ablation with `WRITE_SUBMISSION_PACKAGE=1` and pass the baseline summary through `PROMOTION_BASELINE_SUMMARY_PATH`.
+3. When the candidate beats that recurrent baseline, stays under the artifact cap, and finishes within the wallclock cap, the script writes a package under `records/track_non_record_16mb/<date>_<run_name>/`.
+
+For the full fork/push/Runpod bootstrap flow for this modified trainer, see [docs/runpod_modified_trainer.md](docs/runpod_modified_trainer.md). The helpers are:
+
+- `./scripts/prepare_runpod_fork.sh`
+- `./scripts/runpod_train.sh`
 
 For dataset export, tokenizer export, and docs-cache rebuild instructions, see [data/README.md](data/README.md).
 
