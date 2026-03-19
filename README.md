@@ -158,6 +158,11 @@ For the full fork/push/Runpod bootstrap flow for this modified trainer, see [doc
 - `./scripts/prepare_runpod_fork.sh`
 - `./scripts/runpod_train.sh`
 
+For the modular refactor package under `adaptive_recurrent_int4_refactor/`, see [docs/runpod_refactor_package.md](docs/runpod_refactor_package.md). The helpers are:
+
+- `./scripts/runpod_refactor_bootstrap.sh`
+- `./scripts/runpod_refactor_train.sh`
+
 For dataset export, tokenizer export, and docs-cache rebuild instructions, see [data/README.md](data/README.md).
 
 
